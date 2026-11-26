@@ -106,6 +106,22 @@ def test_stale_lock_file_does_not_block(tmp_path):
     store.release()
 
 
+
+def test_lock_taken_in_a_worker_thread_is_released_by_another(tmp_path):
+    """The async flow acquires in a worker thread and releases on the loop."""
+    import threading
+
+    store = AuthStore(URL, directory=tmp_path)
+    worker = threading.Thread(target=store.acquire, args=(0.5,))
+    worker.start()
+    worker.join()
+    assert store.holds_lock
+    store.release()
+    assert not store.holds_lock
+    other = AuthStore(URL, directory=tmp_path)
+    other.acquire(0.5)
+    other.release()
+
 def _wait_for(path: Path, timeout: float = 10) -> None:
     deadline = time.monotonic() + timeout
     while not path.exists():

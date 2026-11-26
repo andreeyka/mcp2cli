@@ -86,7 +86,11 @@ class AuthStore:
         self.directory = AUTH_DIR if directory is None else directory
         self.record_path = self.directory / f"{self.key}.json"
         self.lock_path = self.directory / f"{self.key}.lock"
-        self._lock = filelock.FileLock(str(self.lock_path), mode=0o600)
+        # Not thread-local: the async flow acquires in a worker thread and
+        # releases on the event loop thread.
+        self._lock = filelock.FileLock(
+            str(self.lock_path), mode=0o600, thread_local=False
+        )
 
     @property
     def holds_lock(self) -> bool:

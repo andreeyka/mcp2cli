@@ -39,9 +39,10 @@ import anyio
 import httpx
 
 if TYPE_CHECKING:
+    from mcp.client.auth.oauth2 import OAuthContext
     from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
 
-    from mcp2cli.auth_store import AuthRecord, AuthStore
+    from mcp2cli.auth_store import AuthError, AuthRecord, AuthStore
 
 IS_WINDOWS = os.name == "nt"
 
@@ -1009,8 +1010,9 @@ class RecordTokenStorage:
             self.store.save(record)
 
     def reload(self) -> None:
-        """Re-read the record from disk."""
-        self._record = self._read()
+        """Re-read the record from disk; in memory-only mode keep the record."""
+        if not self.memory_only:
+            self._record = self._read()
 
     @property
     def client_id(self) -> str | None:
@@ -1217,9 +1219,165 @@ def _prompt_oauth_callback(attempts: int = 3) -> tuple[str, str, str | None]:
             print(f"{exc} ({remaining} attempt(s) left)", file=sys.stderr)
 
 
+LOCK_WAIT_NONINTERACTIVE = 30.0
+LOCK_WAIT_INTERACTIVE = 330.0  # covers the 300 s wait for the browser callback
+
+
+class _LockedAuthFlow:
+    """Auth flow shared by both OAuth providers: change credentials only under
+    the store's cross-process lock, and fail fast when the user must act.
+
+    A valid token is sent without taking the lock or writing anything. A
+    refresh or a login takes the lock first, then re-reads the record, so a
+    token another process refreshed meanwhile is adopted instead of burning
+    the rotated refresh token. A 401 on a token that looked valid adopts a
+    newer record, else tries one refresh, else needs a login.
+    """
+
+    needs_user: bool  # True: a login needs the user (authorization code)
+    context: OAuthContext
+    _force_expired = False  # make the SDK's own refresh branch run
+    _refresh_unavailable: int | None = None  # status of a transient refresh failure
+    _adopted = False  # this flow already re-ran with a record another process wrote
+    _refreshed = False  # this flow already spent its one refresh after a 401
+    _listener: HTTPServer | None = None
+
+    def __init__(self, *args, interactive: bool, login_hint: str, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.interactive = interactive
+        self.login_hint = login_hint
+
+    async def _initialize(self) -> None:
+        await super()._initialize()
+        # The SDK reads a falsy expiry as "never expires", so a forced expiry
+        # is a moment in the past, not 0.
+        self.context.token_expiry_time = (
+            1.0 if self._force_expired else self.context.storage.expires_at
+        )
+
+    async def _handle_refresh_response(self, response) -> bool:
+        self._force_expired = False
+        return await super()._handle_refresh_response(response)
+
+    def _login_required(self) -> AuthError:
+        from mcp2cli.auth_store import AuthError, AuthFailure
+
+        return AuthError(
+            AuthFailure.LOGIN_REQUIRED,
+            f"login required for {self.context.server_url}. Run: {self.login_hint}",
+        )
+
+    async def _lock_for_change(self) -> None:
+        from mcp2cli.auth_store import AuthError, AuthFailure
+
+        storage = self.context.storage
+        store = storage.store
+        if store.holds_lock or storage.memory_only:
+            return
+        if not store.is_writable():
+            if not self.needs_user:
+                storage.memory_only = True
+                return
+            raise AuthError(
+                AuthFailure.STORE_NOT_WRITABLE,
+                f"cannot write OAuth credentials to {store.directory}; allow writes "
+                "to it or set MCP2CLI_AUTH_DIR. Stored credentials were left untouched.",
+            )
+        wait = LOCK_WAIT_INTERACTIVE if self.interactive else LOCK_WAIT_NONINTERACTIVE
+        await anyio.to_thread.run_sync(store.acquire, wait)
+
+    async def _after_resource_401(self, sent: OAuthToken | None) -> bool:
+        """Decide what a 401 on the resource request means.
+
+        Returns True to re-run the flow with the record as it now is on disk.
+        """
+        from mcp2cli.auth_store import AuthError, AuthFailure
+
+        storage = self.context.storage
+        await self._lock_for_change()
+        storage.reload()
+        on_disk = await storage.get_tokens()
+        if self._refresh_unavailable is not None:
+            # Our own refresh failed temporarily under the lock: the record
+            # is still good, and neither a retry now nor a login would help.
+            raise AuthError(
+                AuthFailure.REFRESH_UNAVAILABLE,
+                f"token refresh for {self.context.server_url} failed temporarily "
+                f"(HTTP {self._refresh_unavailable}); stored credentials were "
+                "kept, retry later",
+            )
+        if not self._adopted and on_disk is not None and on_disk != sent:
+            self._adopted = True  # someone else already fixed it
+            return True
+        if not self._refreshed and on_disk is not None and on_disk.refresh_token:
+            self._refreshed = self._force_expired = True  # one refresh attempt
+            return True
+        if self.needs_user and not self.interactive:
+            raise self._login_required()
+        if self.needs_user:
+            await self._prepare_login()
+        return False
+
+    async def async_auth_flow(self, request):
+        from mcp.client.auth.utils import extract_field_from_www_auth
+
+        storage = self.context.storage
+        self._force_expired = False
+        self._refresh_unavailable = None
+        self._adopted = self._refreshed = False
+        try:
+            while True:
+                storage.reload()
+                await self._initialize()
+                if not self.context.is_token_valid() and self.context.can_refresh_token():
+                    await self._lock_for_change()
+                    storage.reload()  # another process may have refreshed
+                    await self._initialize()
+                restart = False
+                answered = False
+                gen = super().async_auth_flow(request)
+                try:
+                    outgoing = await gen.__anext__()
+                    while True:
+                        sent = self.context.current_tokens
+                        response = yield outgoing
+                        # Only the first answer to the resource request: the
+                        # SDK's retry after a login is the caller's result.
+                        if outgoing is request and not answered:
+                            answered = True
+                            if response.status_code == 401:
+                                restart = await self._after_resource_401(sent)
+                            elif (
+                                response.status_code == 403
+                                and extract_field_from_www_auth(response, "error")
+                                == "insufficient_scope"
+                            ):
+                                await self._lock_for_change()
+                                if self.needs_user and self.interactive:
+                                    await self._prepare_login()
+                        if restart:
+                            break
+                        outgoing = await gen.asend(response)
+                except StopAsyncIteration:
+                    return
+                finally:
+                    await gen.aclose()
+                request.headers.pop("Authorization", None)
+        finally:
+            storage.store.release()
+            self._close_listener()
+
+    def _close_listener(self) -> None:
+        if self._listener is not None:
+            self._listener.server_close()
+            self._listener = None
+
+
 def build_oauth_provider(
     server_url: str,
     *,
+    interactive: bool,
+    login_hint: str,
     client_id: str | None = None,
     client_secret: str | None = None,
     client_name: str = "mcp2cli",
@@ -1254,6 +1412,10 @@ def build_oauth_provider(
     manual_callback skips the local callback server entirely and reads the
     redirect URL from stdin instead, for hosts where the browser runs on a
     different machine (issue #71).
+
+    interactive: whether a login may open a browser or prompt; when False a
+    needed login fails with ``AuthFailure.LOGIN_REQUIRED``, whose message
+    tells the user to run ``login_hint``.
     """
     from mcp.shared.auth import OAuthClientInformationFull, OAuthClientMetadata
     from pydantic import AnyUrl
@@ -1284,19 +1446,21 @@ def build_oauth_provider(
             ),
         )
 
-        class _RobustClientCredentialsProvider(ClientCredentialsOAuthProvider):
+        class _RobustClientCredentialsProvider(
+            _LockedAuthFlow, ClientCredentialsOAuthProvider
+        ):
             """Client-credentials provider that restores expiry across restarts.
 
             Issue #57: the upstream ``_initialize`` reloads tokens without
             their absolute expiry, so an expired access token looks valid
             after a process restart and a stale Bearer is sent — triggering a
             401 before the provider re-authenticates. The record carries the
-            expiry, so expired tokens are detected proactively.
+            expiry (restored by ``_LockedAuthFlow._initialize``), so expired
+            tokens are detected proactively. No user is needed: on a
+            read-only store the token is fetched into memory only.
             """
 
-            async def _initialize(self) -> None:
-                await super()._initialize()
-                self.context.token_expiry_time = cc_storage.expires_at
+            needs_user = False
 
         # v2 renamed the `scopes` argument to `scope`.
         import inspect
@@ -1312,6 +1476,8 @@ def build_oauth_provider(
             storage=cc_storage,
             client_id=client_id,
             client_secret=client_secret,
+            interactive=interactive,
+            login_hint=login_hint,
             **{scope_kwarg: scope},
         )
 
@@ -1376,7 +1542,7 @@ def build_oauth_provider(
     if static_client is not None:
         storage.set_static_client(static_client)
 
-    class _RobustOAuthClientProvider(OAuthClientProvider):
+    class _RobustOAuthClientProvider(_LockedAuthFlow, OAuthClientProvider):
         """OAuthClientProvider over the record store, with stale-DCR recovery.
 
         Fixes for issue #50 — Atlassian "Internal Server Error" on next-day
@@ -1394,10 +1560,10 @@ def build_oauth_provider(
            returns an opaque 500 page rather than a clean ``invalid_client``
            redirect and the CLI hangs on the callback.
 
-        We restore ``token_expiry_time`` from the record's absolute expiry,
-        and — only when the token endpoint *definitively* rejects the client
-        or grant — clear the grant so the subsequent re-auth performs fresh
-        Dynamic Client Registration.
+        ``_LockedAuthFlow`` restores ``token_expiry_time`` from the record's
+        absolute expiry; and only when the token endpoint *definitively*
+        rejects the client or grant do we clear the grant, so the subsequent
+        re-auth performs fresh Dynamic Client Registration.
 
         Issue #59: the wipe must NOT fire on a transient refresh failure (a
         brief 5xx, clock skew, a momentarily-unhappy token endpoint). Erasing
@@ -1412,11 +1578,7 @@ def build_oauth_provider(
         redirect URI and starts the callback listener when a login starts.
         """
 
-        _listener: HTTPServer | None = None
-
-        async def _initialize(self) -> None:
-            await super()._initialize()
-            self.context.token_expiry_time = storage.expires_at
+        needs_user = True
 
         @staticmethod
         async def _refresh_failure_is_definitive(response) -> bool:
@@ -1471,6 +1633,8 @@ def build_oauth_provider(
                 if await self._refresh_failure_is_definitive(response):
                     self.context.client_info = None
                     storage.clear_grant()
+                else:
+                    self._refresh_unavailable = response.status_code
                 return ok
             # Carry the prior refresh token forward when the server did not
             # issue a new one, then re-persist so it survives a restart.
@@ -1481,30 +1645,12 @@ def build_oauth_provider(
                 await storage.set_tokens(tokens)
             return ok
 
-        async def async_auth_flow(self, request):
-            # The redirect URI must be final before the SDK registers a
-            # client, and the SDK registers before it calls redirect_handler.
-            # So the login is prepared at the 401/403 on the resource request
-            # (the very ``request`` object), before the SDK sees it.
-            flow = super().async_auth_flow(request)
-            login_prepared = False
-            try:
-                outgoing = await flow.__anext__()
-                while True:
-                    response = yield outgoing
-                    if (
-                        outgoing is request
-                        and response.status_code in (401, 403)
-                        and not login_prepared
-                    ):
-                        login_prepared = True
-                        await self._prepare_login()
-                    outgoing = await flow.asend(response)
-            except StopAsyncIteration:
-                return
-            finally:
-                await flow.aclose()
-                self._close_listener()
+        async def _perform_authorization_code_grant(self):
+            # Backstop for paths that reach the authorization request without
+            # a 401 on the resource request (a 403 scope step-up).
+            if not self.interactive:
+                raise self._login_required()
+            return await super()._perform_authorization_code_grant()
 
         async def _prepare_login(self) -> None:
             """Settle the real redirect URI and start the callback listener."""
@@ -1542,11 +1688,6 @@ def build_oauth_provider(
                 return f"http://127.0.0.1:{_find_free_port()}/callback"
             self._listener = _bind_callback_server("127.0.0.1", 0)
             return f"http://127.0.0.1:{self._listener.server_address[1]}/callback"
-
-        def _close_listener(self) -> None:
-            if self._listener is not None:
-                self._listener.server_close()
-                self._listener = None
 
         async def _await_loopback_callback(self):
             server = self._listener
@@ -1606,6 +1747,8 @@ def build_oauth_provider(
             storage=storage,
             redirect_handler=redirect_handler,
             callback_handler=callback_handler,
+            interactive=interactive,
+            login_hint=login_hint,
         )
 
     async def open_browser(auth_url: str) -> None:
@@ -1618,6 +1761,8 @@ def build_oauth_provider(
         client_metadata=client_metadata,
         storage=storage,
         redirect_handler=open_browser,
+        interactive=interactive,
+        login_hint=login_hint,
     )
     provider.context.callback_handler = provider._await_loopback_callback
     return provider
@@ -5538,6 +5683,8 @@ def _setup_oauth(pre_args):
         redirect_uri=pre_args.oauth_redirect_uri,
         flow=flow,
         manual_callback=getattr(pre_args, "oauth_manual_callback", False),
+        interactive=True,
+        login_hint="",
     )
 
 
