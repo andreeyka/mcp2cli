@@ -1,0 +1,153 @@
+import os
+import stat
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+from mcp.shared.auth import OAuthToken
+
+from mcp2cli.auth_store import (
+    AuthError,
+    AuthFailure,
+    AuthRecord,
+    AuthStore,
+    TokenState,
+    server_key_for,
+)
+
+URL = "https://as.example.com/mcp"
+HOLDER = Path(__file__).parent / "_auth_lock_holder.py"
+
+
+def _record(**kw):
+    base = dict(
+        server_url=URL,
+        client_id="cid",
+        tokens=OAuthToken(access_token="AT", token_type="Bearer", refresh_token="RT"),
+        expires_at=2000.0,
+    )
+    return AuthRecord(**{**base, **kw})
+
+
+def test_roundtrip(tmp_path):
+    store = AuthStore(URL, directory=tmp_path / "auth")
+    assert store.load() is None
+    store.save(_record())
+    assert store.load() == _record()
+
+
+def test_constructor_touches_no_disk(tmp_path):
+    AuthStore(URL, directory=tmp_path / "auth")
+    assert not (tmp_path / "auth").exists()
+
+
+def test_default_directory_read_at_call_time(tmp_path):
+    assert AuthStore(URL).directory == tmp_path / "auth"
+
+
+def test_server_key_is_stable_and_distinct():
+    assert server_key_for(URL) == server_key_for(URL)
+    assert len(server_key_for(URL)) == 16
+    assert server_key_for(URL) != server_key_for(URL + "/x")
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX modes")
+def test_modes(tmp_path):
+    store = AuthStore(URL, directory=tmp_path / "auth")
+    store.save(_record())
+    assert stat.S_IMODE(store.directory.stat().st_mode) == 0o700
+    assert stat.S_IMODE(store.record_path.stat().st_mode) == 0o600
+
+
+@pytest.mark.parametrize(
+    "content", ["", "{", "[]", '{"schema_version": 99, "server_url": "x"}']
+)
+def test_unusable_record_is_absent(tmp_path, content):
+    store = AuthStore(URL, directory=tmp_path)
+    store.record_path.write_text(content)
+    assert store.load() is None
+
+
+def test_delete(tmp_path):
+    store = AuthStore(URL, directory=tmp_path)
+    store.delete()
+    store.save(_record())
+    store.delete()
+    assert store.load() is None
+
+
+def test_token_state():
+    r = _record()
+    assert r.token_state("cid", now=1999.0) is TokenState.VALID
+    assert r.token_state("cid", now=2000.0) is TokenState.REFRESHABLE
+    assert r.token_state("other", now=1999.0) is TokenState.ABSENT
+    assert _record(expires_at=None).token_state("cid", now=9e9) is TokenState.VALID
+    no_rt = _record(tokens=OAuthToken(access_token="AT", token_type="Bearer"))
+    assert no_rt.token_state("cid", now=2000.0) is TokenState.ABSENT
+
+
+def test_exit_codes():
+    assert AuthFailure.LOGIN_REQUIRED.exit_code == 3
+    assert AuthFailure.STORE_NOT_WRITABLE.exit_code == 4
+    assert AuthFailure.REFRESH_UNAVAILABLE.exit_code == 5
+    assert AuthFailure.LOGIN_REQUIRED == "login_required"
+
+
+def test_stale_lock_file_does_not_block(tmp_path):
+    store = AuthStore(URL, directory=tmp_path)
+    store.lock_path.write_text("")
+    store.acquire(0.5)
+    assert store.holds_lock
+    store.acquire(0.5)  # re-entrant no-op
+    store.release()
+    assert not store.holds_lock
+    store.release()
+
+
+def _wait_for(path: Path, timeout: float = 10) -> None:
+    deadline = time.monotonic() + timeout
+    while not path.exists():
+        assert time.monotonic() < deadline, f"timed out waiting for {path}"
+        time.sleep(0.02)
+
+
+def test_lock_excludes_other_process(tmp_path):
+    ready, release = tmp_path / "ready", tmp_path / "release"
+    tokens = _record().model_dump_json()
+    holder = subprocess.Popen(
+        [sys.executable, str(HOLDER), str(tmp_path), URL, str(ready), str(release), tokens]
+    )
+    try:
+        _wait_for(ready)
+        store = AuthStore(URL, directory=tmp_path)
+        with pytest.raises(AuthError) as e:
+            store.acquire(0.3)
+        assert e.value.failure is AuthFailure.LOGIN_REQUIRED
+        assert e.value.message == (
+            f"another mcp2cli process is holding the login for {URL}"
+        )
+        release.touch()
+        assert holder.wait(timeout=10) == 0
+    finally:
+        if holder.poll() is None:
+            holder.kill()
+    store.acquire(5)
+    store.release()
+    assert store.load() == _record()
+
+
+@pytest.mark.skipif(
+    os.name != "posix" or os.geteuid() == 0, reason="needs POSIX permissions"
+)
+def test_is_writable(tmp_path):
+    d = tmp_path / "auth"
+    d.mkdir()
+    assert AuthStore(URL, directory=d).is_writable()
+    d.chmod(0o500)
+    try:
+        assert not AuthStore(URL, directory=d).is_writable()
+        assert AuthStore(URL, directory=d).load() is None
+    finally:
+        d.chmod(0o700)

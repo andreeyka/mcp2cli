@@ -9,10 +9,12 @@ authors = [
 ]
 requires-python = ">=3.10"
 dependencies = [
+    "filelock",
     "httpx",
     # Works on both SDK majors; 1.26 is the floor we verify in CI, and the one
     # where `streamable_http_client` + `create_mcp_http_client` are both present.
     "mcp>=1.26,<3",
+    "pydantic",
     "pyyaml",
 ]
 

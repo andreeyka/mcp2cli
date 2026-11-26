@@ -341,8 +341,11 @@ def mcp_test_server_cmd():
 def _clean_cache(tmp_path, monkeypatch):
     """Redirect cache dir to tmp for all tests."""
     import mcp2cli
+    import mcp2cli.auth_store
 
     monkeypatch.setattr(mcp2cli, "CACHE_DIR", tmp_path / "cache")
+    monkeypatch.setattr(mcp2cli.auth_store, "AUTH_DIR", tmp_path / "auth")
+    monkeypatch.setenv("MCP2CLI_AUTH_DIR", str(tmp_path / "auth"))
 
 
 @pytest.fixture
