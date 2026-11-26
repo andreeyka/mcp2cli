@@ -57,14 +57,21 @@ in an isolated cache directory; 5-9 follow from reading the code.
   with the user: one re-login per server.
 - Session daemons (`--session-*`). They do not use OAuth today (the
   provider is never passed to them) and stay untouched.
+- Making OAuth work for OpenAPI and GraphQL requests. Found while
+  planning: those modes hand the provider to a synchronous `httpx.Client`,
+  which the SDK provider does not support. On SDK 1.26 the request goes out
+  with no `Authorization` header; on SDK 2.x it raises `TypeError`. This is
+  an existing defect independent of storage and needs its own change. The
+  store, the lock and the `--auth-*` flags built here are source-agnostic,
+  so that change will inherit them.
 - Sandbox network policy. If the sandbox blocks the MCP host, nothing here
   helps.
 
 ## Anti-goals
 
 - A background token broker, or any second long-lived process.
-- A fix that works only for the shims or only for MCP mode. OpenAPI and
-  GraphQL use the same provider and must get the same behaviour.
+- A fix that works only for the shims or that is tied to MCP mode in its
+  design. Nothing in the store, the lock or the flags may assume MCP.
 - Losing a still-valid refresh token under any failure the client can
   foresee (unwritable store, lost race, transient server error).
 
@@ -192,6 +199,8 @@ Failures that need the user are domain exceptions carrying a code from a
 
 - login required: one line on stderr naming the command to run
 - store not writable: one line naming the directory
+- refresh temporarily unavailable: the token endpoint failed in a way a
+  retry may survive; the record is kept and no login is attempted
 
 The command in the "login required" line is, in order of preference:
 
@@ -219,7 +228,8 @@ Flags, in the style of the existing `--list`, `--search` and
 - `--auth-logout`: delete the record for this server.
 
 They work with every source kind that accepts `--oauth` (MCP HTTP/SSE,
-OpenAPI, GraphQL, baked tools).
+OpenAPI, GraphQL, baked tools): login is driven by a probe request to the
+server URL, not by the source's own request path.
 
 ### Cache stays a cache
 
