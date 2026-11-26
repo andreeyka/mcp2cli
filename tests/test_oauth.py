@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 
 import pytest
 
@@ -93,393 +94,468 @@ class TestResolveSecret:
         assert mcp2cli.resolve_secret(f"file:{secret_file}") == "no-newline"
 
 
-class TestFileTokenStorage:
-    """Tests for FileTokenStorage persistence."""
+URL = "https://example.com/mcp"
+REGISTERED_URI = "http://127.0.0.1:47811/callback"
 
-    def test_roundtrip_tokens(self, tmp_path, monkeypatch):
-        monkeypatch.setattr(mcp2cli, "OAUTH_DIR", tmp_path / "oauth")
-        storage = mcp2cli.FileTokenStorage("https://example.com/mcp")
 
+def _tokens(**overrides):
+    from mcp.shared.auth import OAuthToken
+
+    fields = {
+        "access_token": "AT",
+        "token_type": "Bearer",
+        "refresh_token": "RT",
+        "expires_in": 3600,
+    }
+    return OAuthToken(**{**fields, **overrides})
+
+
+def _registered_client(client_id="dcr-id", redirect_uri=REGISTERED_URI):
+    from mcp.shared.auth import OAuthClientInformationFull
+
+    return OAuthClientInformationFull(client_id=client_id, redirect_uris=[redirect_uri])
+
+
+def _static_client(client_id="AgentGateway", client_secret=None):
+    from mcp.shared.auth import OAuthClientInformationFull
+
+    return OAuthClientInformationFull(
+        client_id=client_id,
+        client_secret=client_secret,
+        redirect_uris=["http://127.0.0.1/callback"],
+    )
+
+
+def _store(url=URL):
+    from mcp2cli.auth_store import AuthStore
+
+    return AuthStore(url)
+
+
+def _seed(url=URL, **fields):
+    """Save one record for *url* and return its store."""
+    from mcp2cli.auth_store import AuthRecord
+
+    store = _store(url)
+    store.save(AuthRecord(server_url=url, **fields))
+    return store
+
+
+def _redirect_uris(provider):
+    return [str(u) for u in provider.context.client_metadata.redirect_uris]
+
+
+def _initialize(provider):
+    import anyio
+
+    anyio.run(provider._initialize)
+
+
+def _no_http_server(*args, **kwargs):
+    raise AssertionError("must not bind a local HTTP server")
+
+
+class TestRecordTokenStorage:
+    """The SDK's TokenStorage, backed by one AuthRecord per server."""
+
+    def test_static_client_never_written(self):
         import anyio
 
-        async def _test():
-            # Initially empty
-            assert await storage.get_tokens() is None
-            assert await storage.get_client_info() is None
+        store = _store()
+        storage = mcp2cli.RecordTokenStorage(
+            store, _static_client("AgentGateway", client_secret="S")
+        )
 
-            # Store tokens
-            from mcp.shared.auth import OAuthToken
+        async def _drive():
+            await storage.set_client_info(_static_client("AgentGateway", "S"))
+            await storage.set_tokens(_tokens())
 
-            token = OAuthToken(access_token="test-access", token_type="Bearer", refresh_token="test-refresh")
-            await storage.set_tokens(token)
+        anyio.run(_drive)
 
-            # Retrieve tokens
-            loaded = await storage.get_tokens()
-            assert loaded is not None
-            assert loaded.access_token == "test-access"
-            assert loaded.refresh_token == "test-refresh"
+        assert "S" not in store.record_path.read_text()
+        record = store.load()
+        assert record.client is None
+        assert record.client_id == "AgentGateway"
+        assert record.tokens.access_token == "AT"
 
-        anyio.run(_test)
-
-    def test_roundtrip_client_info(self, tmp_path, monkeypatch):
-        monkeypatch.setattr(mcp2cli, "OAUTH_DIR", tmp_path / "oauth")
-        storage = mcp2cli.FileTokenStorage("https://example.com/mcp")
-
+    def test_tokens_for_other_client_are_absent(self):
         import anyio
 
-        async def _test():
-            from mcp.shared.auth import OAuthClientInformationFull
+        _seed(client_id="old", tokens=_tokens(), expires_at=time.time() + 600)
+        storage = mcp2cli.RecordTokenStorage(_store(), _static_client("new"))
 
-            info = OAuthClientInformationFull(
-                client_id="my-client",
-                client_secret="my-secret",
-                redirect_uris=["http://127.0.0.1:9999/callback"],
+        assert anyio.run(storage.get_tokens) is None
+        assert storage.expires_at is None
+
+    def test_dynamic_client_roundtrip(self):
+        import anyio
+
+        storage = mcp2cli.RecordTokenStorage(_store(), None)
+        anyio.run(storage.set_client_info, _registered_client())
+
+        fresh = mcp2cli.RecordTokenStorage(_store(), None)
+        assert anyio.run(fresh.get_client_info) == _registered_client()
+        assert fresh.client_id == "dcr-id"
+        assert fresh.registered_redirect_uri == REGISTERED_URI
+
+    def test_set_tokens_records_absolute_expiry(self):
+        """Issue #50: the absolute expiry survives into the next process."""
+        import anyio
+
+        storage = mcp2cli.RecordTokenStorage(_store(), None)
+        before = time.time()
+        anyio.run(storage.set_tokens, _tokens(expires_in=3600))
+        after = time.time()
+
+        fresh = mcp2cli.RecordTokenStorage(_store(), None)
+        assert before + 3600 <= fresh.expires_at <= after + 3600
+
+    def test_set_tokens_without_expires_in(self):
+        import anyio
+
+        _seed(tokens=_tokens(), expires_at=1.0)
+        storage = mcp2cli.RecordTokenStorage(_store(), None)
+        anyio.run(storage.set_tokens, _tokens(expires_in=None))
+
+        assert storage.expires_at is None
+        assert _store().load().expires_at is None
+
+    def test_memory_only_writes_nothing(self, tmp_path):
+        import anyio
+
+        storage = mcp2cli.RecordTokenStorage(_store(), None)
+        storage.memory_only = True
+
+        async def _drive():
+            await storage.set_client_info(_registered_client())
+            await storage.set_tokens(_tokens(access_token="in-memory"))
+            return await storage.get_tokens()
+
+        assert anyio.run(_drive).access_token == "in-memory"
+        storage.clear_grant()
+        assert not (tmp_path / "auth").exists()
+
+    def test_clear_grant_drops_tokens_and_registered_client(self):
+        import anyio
+
+        store = _seed(
+            client_id="dcr-id",
+            client=_registered_client(),
+            tokens=_tokens(),
+            expires_at=time.time() + 600,
+        )
+        storage = mcp2cli.RecordTokenStorage(store, None)
+        storage.clear_grant()
+
+        record = store.load()
+        assert (record.client, record.tokens, record.expires_at) == (None, None, None)
+        assert anyio.run(storage.get_tokens) is None
+        assert anyio.run(storage.get_client_info) is None
+
+    def test_reload_reads_what_another_process_saved(self):
+        import anyio
+
+        storage = mcp2cli.RecordTokenStorage(_store(), None)
+        assert anyio.run(storage.get_tokens) is None
+        _seed(tokens=_tokens(access_token="from-elsewhere"))
+
+        storage.reload()
+        assert anyio.run(storage.get_tokens).access_token == "from-elsewhere"
+
+    def test_static_client_replaced_by_set_static_client(self):
+        import anyio
+
+        storage = mcp2cli.RecordTokenStorage(_store(), _static_client("first"))
+        storage.set_static_client(_static_client("second"))
+
+        assert storage.client_id == "second"
+        assert anyio.run(storage.get_client_info).client_id == "second"
+
+
+class TestBuildHasNoSideEffects:
+    """Building a provider binds, connects and writes nothing."""
+
+    def test_no_bind_no_write(self, tmp_path, monkeypatch):
+        calls = []
+        monkeypatch.setattr(
+            mcp2cli.socket,
+            "socket",
+            lambda *a, **k: calls.append(a)
+            or (_ for _ in ()).throw(AssertionError("socket")),
+        )
+        monkeypatch.setattr(
+            mcp2cli,
+            "HTTPServer",
+            lambda *a, **k: (_ for _ in ()).throw(AssertionError("bind")),
+        )
+        mcp2cli.build_oauth_provider(URL, client_id="AgentGateway")
+        mcp2cli.build_oauth_provider(URL)
+        mcp2cli.build_oauth_provider(URL, manual_callback=True)
+        mcp2cli.build_oauth_provider(URL, redirect_uri="http://localhost:19876/callback")
+        mcp2cli.build_oauth_provider(URL, client_id="id", client_secret="secret")
+        assert calls == []
+        assert not (tmp_path / "auth").exists()
+
+    def test_two_builds_keep_registered_client(self):
+        """The old code deleted the client when a second, concurrent build
+        found the first one's callback port busy."""
+        store = _seed(client_id="dcr-id", client=_registered_client(), tokens=_tokens())
+
+        first = mcp2cli.build_oauth_provider(URL)
+        second = mcp2cli.build_oauth_provider(URL)
+
+        assert store.load().client is not None
+        assert _redirect_uris(first) == _redirect_uris(second) == [REGISTERED_URI]
+
+
+class TestPrepareLogin:
+    """_prepare_login settles the redirect URI and starts the listener."""
+
+    @staticmethod
+    def _prepare(provider):
+        import anyio
+
+        anyio.run(provider._prepare_login)
+        return provider
+
+    def test_registered_port_reused_when_free(self):
+        """Issue #54: a dynamically registered client keeps its redirect URI."""
+        port = mcp2cli._find_free_port()
+        registered = f"http://127.0.0.1:{port}/callback"
+        store = _seed(client_id="dcr-id", client=_registered_client(redirect_uri=registered))
+
+        provider = self._prepare(mcp2cli.build_oauth_provider(URL))
+        try:
+            assert _redirect_uris(provider) == [registered]
+            assert provider._listener.server_address[1] == port
+            assert store.load().client is not None
+        finally:
+            provider._close_listener()
+
+    def test_registered_port_busy_reregisters(self):
+        import socket
+
+        blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        blocker.bind(("127.0.0.1", 0))
+        blocker.listen(1)
+        taken = blocker.getsockname()[1]
+        registered = f"http://127.0.0.1:{taken}/callback"
+        store = _seed(
+            client_id="dcr-id",
+            client=_registered_client(redirect_uri=registered),
+            tokens=_tokens(),
+        )
+        try:
+            provider = mcp2cli.build_oauth_provider(URL)
+            _initialize(provider)
+            assert provider.context.client_info is not None
+            self._prepare(provider)
+        finally:
+            blocker.close()
+        try:
+            record = store.load()
+            assert record.client is None
+            assert record.tokens is None
+            assert provider.context.client_info is None
+            (uri,) = _redirect_uris(provider)
+            assert uri != registered
+            assert uri == f"http://127.0.0.1:{provider._listener.server_address[1]}/callback"
+        finally:
+            provider._close_listener()
+
+    def test_fresh_port_when_nothing_registered(self):
+        provider = self._prepare(mcp2cli.build_oauth_provider(URL))
+        try:
+            port = provider._listener.server_address[1]
+            assert _redirect_uris(provider) == [f"http://127.0.0.1:{port}/callback"]
+        finally:
+            provider._close_listener()
+
+    def test_explicit_redirect_binds_its_port_and_beats_registered(self):
+        port = mcp2cli._find_free_port()
+        explicit = f"http://localhost:{port}/oauth/callback"
+        _seed(client_id="dcr-id", client=_registered_client())
+
+        provider = self._prepare(
+            mcp2cli.build_oauth_provider(URL, redirect_uri=explicit)
+        )
+        try:
+            assert _redirect_uris(provider) == [explicit]
+            assert provider._listener.server_address[1] == port
+        finally:
+            provider._close_listener()
+
+    def test_manual_callback_binds_nothing(self, monkeypatch):
+        monkeypatch.setattr(mcp2cli, "HTTPServer", _no_http_server)
+        monkeypatch.setattr(mcp2cli, "_find_free_port", lambda: 45678)
+
+        provider = self._prepare(
+            mcp2cli.build_oauth_provider(URL, manual_callback=True)
+        )
+        assert _redirect_uris(provider) == ["http://127.0.0.1:45678/callback"]
+        assert provider._listener is None
+
+    def test_manual_callback_keeps_registered_uri(self, monkeypatch):
+        monkeypatch.setattr(mcp2cli, "HTTPServer", _no_http_server)
+        _seed(client_id="dcr-id", client=_registered_client())
+
+        provider = self._prepare(
+            mcp2cli.build_oauth_provider(URL, manual_callback=True)
+        )
+        assert _redirect_uris(provider) == [REGISTERED_URI]
+
+    def test_static_public_client_gets_final_redirect_uri(self):
+        import anyio
+
+        provider = self._prepare(
+            mcp2cli.build_oauth_provider(URL, client_id="pre-configured-id")
+        )
+        try:
+            (uri,) = _redirect_uris(provider)
+            client = anyio.run(provider.context.storage.get_client_info)
+            assert client.client_id == "pre-configured-id"
+            assert client.client_secret is None
+            assert client.token_endpoint_auth_method == "none"
+            assert [str(u) for u in client.redirect_uris] == [uri]
+            assert provider.context.client_info == client
+            assert _store().load() is None
+        finally:
+            provider._close_listener()
+
+    def test_static_confidential_client_uses_client_secret_post(self):
+        import anyio
+
+        provider = self._prepare(
+            mcp2cli.build_oauth_provider(
+                URL,
+                client_id="slack-client-id",
+                client_secret="slack-client-secret",
+                flow="authorization_code",
+                manual_callback=True,
             )
-            await storage.set_client_info(info)
-
-            loaded = await storage.get_client_info()
-            assert loaded is not None
-            assert loaded.client_id == "my-client"
-            assert loaded.client_secret == "my-secret"
-
-        anyio.run(_test)
-
-    def test_different_servers_get_different_storage(self, tmp_path, monkeypatch):
-        monkeypatch.setattr(mcp2cli, "OAUTH_DIR", tmp_path / "oauth")
-        s1 = mcp2cli.FileTokenStorage("https://server-a.com/mcp")
-        s2 = mcp2cli.FileTokenStorage("https://server-b.com/mcp")
-        assert s1._dir != s2._dir
-
-    def test_corrupt_token_file_returns_none(self, tmp_path, monkeypatch):
-        monkeypatch.setattr(mcp2cli, "OAUTH_DIR", tmp_path / "oauth")
-        storage = mcp2cli.FileTokenStorage("https://example.com/mcp")
-        storage._tokens_path.write_text("not valid json{{{")
-
-        import anyio
-
-        async def _test():
-            assert await storage.get_tokens() is None
-
-        anyio.run(_test)
-
-    def test_set_tokens_writes_expires_at_sidecar(self, tmp_path, monkeypatch):
-        """set_tokens persists an absolute expiry timestamp (issue #50)."""
-        import time
-
-        monkeypatch.setattr(mcp2cli, "OAUTH_DIR", tmp_path / "oauth")
-        storage = mcp2cli.FileTokenStorage("https://example.com/mcp")
-
-        import anyio
-        from mcp.shared.auth import OAuthToken
-
-        async def _test():
-            before = time.time()
-            token = OAuthToken(
-                access_token="a", token_type="Bearer",
-                refresh_token="r", expires_in=3600,
-            )
-            await storage.set_tokens(token)
-            after = time.time()
-
-            expires_at = storage.get_expires_at()
-            assert expires_at is not None
-            assert before + 3600 - 1 <= expires_at <= after + 3600 + 1
-
-        anyio.run(_test)
-
-    def test_set_tokens_without_expires_in_clears_sidecar(self, tmp_path, monkeypatch):
-        """When expires_in is None, any prior sidecar is removed."""
-        monkeypatch.setattr(mcp2cli, "OAUTH_DIR", tmp_path / "oauth")
-        storage = mcp2cli.FileTokenStorage("https://example.com/mcp")
-        storage._tokens_meta_path.write_text(json.dumps({"expires_at": 1.0}))
-
-        import anyio
-        from mcp.shared.auth import OAuthToken
-
-        async def _test():
-            await storage.set_tokens(
-                OAuthToken(access_token="a", token_type="Bearer")
-            )
-            assert storage.get_expires_at() is None
-            assert not storage._tokens_meta_path.exists()
-
-        anyio.run(_test)
-
-    def test_get_expires_at_missing_sidecar(self, tmp_path, monkeypatch):
-        """Older caches with no sidecar return None (backward-compat)."""
-        monkeypatch.setattr(mcp2cli, "OAUTH_DIR", tmp_path / "oauth")
-        storage = mcp2cli.FileTokenStorage("https://example.com/mcp")
-        assert storage.get_expires_at() is None
-
-    def test_clear_client_info_removes_file(self, tmp_path, monkeypatch):
-        monkeypatch.setattr(mcp2cli, "OAUTH_DIR", tmp_path / "oauth")
-        storage = mcp2cli.FileTokenStorage("https://example.com/mcp")
-        storage._client_path.write_text("{}")
-        storage.clear_client_info()
-        assert not storage._client_path.exists()
-        # Idempotent
-        storage.clear_client_info()
-
-    def test_clear_tokens_removes_token_files(self, tmp_path, monkeypatch):
-        monkeypatch.setattr(mcp2cli, "OAUTH_DIR", tmp_path / "oauth")
-        storage = mcp2cli.FileTokenStorage("https://example.com/mcp")
-        storage._tokens_path.write_text("{}")
-        storage._tokens_meta_path.write_text("{}")
-        storage.clear_tokens()
-        assert not storage._tokens_path.exists()
-        assert not storage._tokens_meta_path.exists()
+        )
+        client = anyio.run(provider.context.storage.get_client_info)
+        assert client.client_id == "slack-client-id"
+        assert client.client_secret == "slack-client-secret"
+        assert client.token_endpoint_auth_method == "client_secret_post"
+        assert _store().load() is None
 
 
 class TestRobustOAuthClientProvider:
-    """Behavior of the _RobustOAuthClientProvider subclass (issue #50).
+    """Behaviour of the authorization-code provider subclass (issue #50)."""
 
-    These tests drive ``_initialize`` and ``_handle_refresh_response`` only, so
-    they build the provider with ``manual_callback=True``: the default flow
-    binds its loopback listener in ``build_oauth_provider`` and only closes it
-    once a callback is served, which leaks a bound port for the rest of the
-    session (and made these fixed ports collide once a failing test kept the
-    provider alive in its traceback).
-    """
-
-    def test_initialize_restores_token_expiry_from_sidecar(self, tmp_path, monkeypatch):
+    def test_initialize_restores_token_expiry(self):
         """A fresh process restoring tokens picks up the persisted expiry,
         so an expired access token correctly fails is_token_valid()."""
-        import time
+        _seed(tokens=_tokens(access_token="stale"), expires_at=time.time() - 60)
+        provider = mcp2cli.build_oauth_provider(URL)
+
+        _initialize(provider)
+
+        assert provider.context.token_expiry_time is not None
+        assert provider.context.token_expiry_time < time.time()
+        assert not provider.context.is_token_valid()
+
+    def test_initialize_without_expiry_leaves_expiry_unset(self):
+        """Tokens issued without expires_in are used as valid."""
+        _seed(tokens=_tokens(expires_in=None), expires_at=None)
+        provider = mcp2cli.build_oauth_provider(URL)
+
+        _initialize(provider)
+
+        assert provider.context.current_tokens is not None
+        assert provider.context.token_expiry_time is None
+
+    def test_initialize_ignores_tokens_of_another_client(self):
+        _seed(client_id="old", tokens=_tokens(), expires_at=time.time() + 600)
+        provider = mcp2cli.build_oauth_provider(URL, client_id="new")
+
+        _initialize(provider)
+
+        assert provider.context.current_tokens is None
+        assert provider.context.token_expiry_time is None
+
+    def test_refresh_failure_clears_client_info(self):
+        """A definitive invalid_grant rejection clears the registered client
+        so the subsequent re-auth performs fresh registration."""
         import anyio
-        from mcp.shared.auth import OAuthToken
 
-        monkeypatch.setattr(mcp2cli, "OAUTH_DIR", tmp_path / "oauth")
-        storage = mcp2cli.FileTokenStorage("https://example.com/mcp")
-
-        async def _setup():
-            # Persist a token whose expires_in places expiry in the past
-            await storage.set_tokens(
-                OAuthToken(
-                    access_token="stale",
-                    token_type="Bearer",
-                    refresh_token="r",
-                    expires_in=3600,
-                )
-            )
-            # Rewrite the sidecar so expires_at is firmly in the past.
-            storage._tokens_meta_path.write_text(
-                json.dumps({"expires_at": time.time() - 60})
-            )
-
-        anyio.run(_setup)
-
-        provider = mcp2cli.build_oauth_provider(
-            "https://example.com/mcp",
-            redirect_uri="http://localhost:19881/callback",
-            manual_callback=True,
+        store = _seed(
+            client_id="stale-dcr-id",
+            client=_registered_client("stale-dcr-id"),
+            tokens=_tokens(),
         )
-
-        async def _drive():
-            await provider._initialize()
-            # token_expiry_time must be restored (and in the past)
-            assert provider.context.token_expiry_time is not None
-            assert provider.context.token_expiry_time < time.time()
-            # Therefore the access token is not considered valid …
-            assert not provider.context.is_token_valid()
-            # … but refresh is possible because client_info was pre-seeded
-            # by build_oauth_provider's client_id branch? No — without an
-            # explicit client_id we have no client_info yet, so the SDK
-            # would do a full re-auth. The point of this test is the
-            # expiry restoration; a separate test covers DCR recovery.
-
-        anyio.run(_drive)
-
-    def test_initialize_without_sidecar_leaves_expiry_unset(self, tmp_path, monkeypatch):
-        """Backward compat: caches written by older versions (no sidecar)
-        still load — token_expiry_time stays None (legacy behavior)."""
-        import anyio
-        from mcp.shared.auth import OAuthToken
-
-        monkeypatch.setattr(mcp2cli, "OAUTH_DIR", tmp_path / "oauth")
-        storage = mcp2cli.FileTokenStorage("https://example.com/mcp")
-        # Write tokens.json directly (no sidecar) — simulates old cache.
-        storage._tokens_path.write_text(
-            OAuthToken(
-                access_token="a", token_type="Bearer",
-                refresh_token="r", expires_in=3600,
-            ).model_dump_json()
-        )
-
-        provider = mcp2cli.build_oauth_provider(
-            "https://example.com/mcp",
-            redirect_uri="http://localhost:19882/callback",
-            manual_callback=True,
-        )
-
-        async def _drive():
-            await provider._initialize()
-            assert provider.context.current_tokens is not None
-            assert provider.context.token_expiry_time is None
-
-        anyio.run(_drive)
-
-    def test_refresh_failure_clears_client_info(self, tmp_path, monkeypatch):
-        """A definitive invalid_grant rejection clears the cached DCR
-        client_id so the subsequent re-auth performs fresh registration."""
-        import anyio
-        from mcp.shared.auth import OAuthClientInformationFull
-
-        monkeypatch.setattr(mcp2cli, "OAUTH_DIR", tmp_path / "oauth")
-        storage = mcp2cli.FileTokenStorage("https://example.com/mcp")
-
-        async def _setup():
-            await storage.set_client_info(
-                OAuthClientInformationFull(
-                    client_id="stale-dcr-id",
-                    redirect_uris=["http://localhost:19883/callback"],
-                )
-            )
-
-        anyio.run(_setup)
-        assert storage._client_path.exists()
-
-        provider = mcp2cli.build_oauth_provider(
-            "https://example.com/mcp",
-            redirect_uri="http://localhost:19883/callback",
-            manual_callback=True,
-        )
-
-        # A definitive rejection from the token endpoint.
+        provider = mcp2cli.build_oauth_provider(URL)
         response = _token_endpoint_response(400, b'{"error":"invalid_grant"}')
 
         async def _drive():
             await provider._initialize()
-            provider.context.client_info = await storage.get_client_info()
             assert provider.context.client_info is not None
+            return await provider._handle_refresh_response(response)
 
-            ok = await provider._handle_refresh_response(response)
-            assert ok is False
-            # In-memory and on-disk client_info both cleared
-            assert provider.context.client_info is None
-            assert not storage._client_path.exists()
+        assert anyio.run(_drive) is False
+        assert provider.context.client_info is None
+        record = store.load()
+        assert record.client is None
+        assert record.tokens is None
 
-        anyio.run(_drive)
-
-    def test_transient_refresh_failure_preserves_cache(self, tmp_path, monkeypatch):
+    def test_transient_refresh_failure_preserves_cache(self):
         """Issue #59: a transient refresh failure (5xx, network blip) must
-        NOT erase client.json/tokens.json, otherwise the next headless run
-        is forced into an interactive consent it can never complete."""
+        NOT erase the stored client and tokens, otherwise the next headless
+        run is forced into an interactive consent it can never complete."""
         import anyio
-        from mcp.shared.auth import OAuthClientInformationFull
-        from mcp.shared.auth import OAuthToken
 
-        monkeypatch.setattr(mcp2cli, "OAUTH_DIR", tmp_path / "oauth")
-        storage = mcp2cli.FileTokenStorage("https://example.com/mcp")
-
-        async def _setup():
-            await storage.set_client_info(
-                OAuthClientInformationFull(
-                    client_id="dcr-id",
-                    redirect_uris=["http://localhost:19883/callback"],
-                )
-            )
-            await storage.set_tokens(
-                OAuthToken(
-                    access_token="a",
-                    token_type="Bearer",
-                    refresh_token="r",
-                    expires_in=3600,
-                )
-            )
-
-        anyio.run(_setup)
-        assert storage._client_path.exists()
-        assert storage._tokens_path.exists()
-
-        provider = mcp2cli.build_oauth_provider(
-            "https://example.com/mcp",
-            redirect_uri="http://localhost:19883/callback",
-            manual_callback=True,
+        store = _seed(
+            client_id="dcr-id",
+            client=_registered_client(),
+            tokens=_tokens(),
+            expires_at=time.time() - 60,
         )
-
-        # A 503 from the token endpoint — transient, recoverable on retry.
+        seeded = store.load()
+        provider = mcp2cli.build_oauth_provider(URL)
         response = _token_endpoint_response(503, b"<html>Service Unavailable</html>")
 
         async def _drive():
             await provider._initialize()
-            provider.context.client_info = await storage.get_client_info()
+            return await provider._handle_refresh_response(response)
 
-            ok = await provider._handle_refresh_response(response)
-            assert ok is False
-            # Persisted OAuth state survives so a later run can refresh again.
-            assert provider.context.client_info is not None
-            assert storage._client_path.exists()
-            assert storage._tokens_path.exists()
+        assert anyio.run(_drive) is False
+        assert provider.context.client_info is not None
+        assert store.load() == seeded
 
-        anyio.run(_drive)
-
-    def test_unauthorized_refresh_failure_clears_cache(self, tmp_path, monkeypatch):
+    def test_unauthorized_refresh_failure_clears_cache(self):
         """A bare 401 from the token endpoint means client authentication
-        failed (RFC 6749 §5.2) — definitive, so the cache is wiped."""
+        failed (RFC 6749 §5.2) — definitive, so the record is wiped."""
         import anyio
-        from mcp.shared.auth import OAuthClientInformationFull
 
-        monkeypatch.setattr(mcp2cli, "OAUTH_DIR", tmp_path / "oauth")
-        storage = mcp2cli.FileTokenStorage("https://example.com/mcp")
-
-        async def _setup():
-            await storage.set_client_info(
-                OAuthClientInformationFull(
-                    client_id="stale-dcr-id",
-                    redirect_uris=["http://localhost:19883/callback"],
-                )
-            )
-
-        anyio.run(_setup)
-
-        provider = mcp2cli.build_oauth_provider(
-            "https://example.com/mcp",
-            redirect_uri="http://localhost:19883/callback",
-            manual_callback=True,
+        store = _seed(
+            client_id="stale-dcr-id",
+            client=_registered_client("stale-dcr-id"),
+            tokens=_tokens(),
         )
-
+        provider = mcp2cli.build_oauth_provider(URL)
         response = _token_endpoint_response(401)
 
         async def _drive():
             await provider._initialize()
-            provider.context.client_info = await storage.get_client_info()
+            return await provider._handle_refresh_response(response)
 
-            ok = await provider._handle_refresh_response(response)
-            assert ok is False
-            assert provider.context.client_info is None
-            assert not storage._client_path.exists()
+        assert anyio.run(_drive) is False
+        assert provider.context.client_info is None
+        assert store.load().client is None
 
-        anyio.run(_drive)
-
-    def test_refresh_preserves_refresh_token_when_omitted(self, tmp_path, monkeypatch):
+    def test_refresh_preserves_refresh_token_when_omitted(self):
         """Issue #58: a successful refresh whose response omits refresh_token
-        must carry the previously cached refresh token forward (RFC 6749
+        must carry the previously stored refresh token forward (RFC 6749
         §5.1) and re-persist it, so subsequent refreshes still work."""
         import anyio
-        from mcp.shared.auth import OAuthToken
 
-        monkeypatch.setattr(mcp2cli, "OAUTH_DIR", tmp_path / "oauth")
-        storage = mcp2cli.FileTokenStorage("https://example.com/mcp")
-
-        async def _setup():
-            await storage.set_tokens(
-                OAuthToken(
-                    access_token="old-access",
-                    token_type="Bearer",
-                    refresh_token="keep-me",
-                    expires_in=3600,
-                )
-            )
-
-        anyio.run(_setup)
-
-        provider = mcp2cli.build_oauth_provider(
-            "https://example.com/mcp",
-            redirect_uri="http://localhost:19884/callback",
-            manual_callback=True,
+        store = _seed(
+            client_id="dcr-id",
+            client=_registered_client(),
+            tokens=_tokens(access_token="old-access", refresh_token="keep-me"),
         )
-
-        # Refresh response that rotates the access token but omits refresh_token
+        provider = mcp2cli.build_oauth_provider(URL)
         response = _token_endpoint_response(
             200,
             b'{"access_token":"new-access","token_type":"Bearer","expires_in":3600}',
@@ -487,44 +563,27 @@ class TestRobustOAuthClientProvider:
 
         async def _drive():
             await provider._initialize()
-            ok = await provider._handle_refresh_response(response)
-            assert ok is True
-            # Old refresh token carried forward in memory …
-            assert provider.context.current_tokens.access_token == "new-access"
-            assert provider.context.current_tokens.refresh_token == "keep-me"
-            # … and persisted to disk for the next process.
-            persisted = await storage.get_tokens()
-            assert persisted.refresh_token == "keep-me"
+            return await provider._handle_refresh_response(response)
 
-        anyio.run(_drive)
+        assert anyio.run(_drive) is True
+        assert provider.context.current_tokens.access_token == "new-access"
+        assert provider.context.current_tokens.refresh_token == "keep-me"
+        persisted = store.load()
+        assert persisted.tokens.access_token == "new-access"
+        assert persisted.tokens.refresh_token == "keep-me"
+        assert persisted.client_id == "dcr-id"
 
-    def test_refresh_uses_new_refresh_token_when_present(self, tmp_path, monkeypatch):
+    def test_refresh_uses_new_refresh_token_when_present(self):
         """When the server DOES issue a new refresh token, it replaces the
         old one (the old token must be discarded per RFC 6749 §5.1)."""
         import anyio
-        from mcp.shared.auth import OAuthToken
 
-        monkeypatch.setattr(mcp2cli, "OAUTH_DIR", tmp_path / "oauth")
-        storage = mcp2cli.FileTokenStorage("https://example.com/mcp")
-
-        async def _setup():
-            await storage.set_tokens(
-                OAuthToken(
-                    access_token="old-access",
-                    token_type="Bearer",
-                    refresh_token="old-refresh",
-                    expires_in=3600,
-                )
-            )
-
-        anyio.run(_setup)
-
-        provider = mcp2cli.build_oauth_provider(
-            "https://example.com/mcp",
-            redirect_uri="http://localhost:19885/callback",
-            manual_callback=True,
+        store = _seed(
+            client_id="dcr-id",
+            client=_registered_client(),
+            tokens=_tokens(access_token="old-access", refresh_token="old-refresh"),
         )
-
+        provider = mcp2cli.build_oauth_provider(URL)
         response = _token_endpoint_response(
             200,
             b'{"access_token":"new-access","token_type":"Bearer",'
@@ -533,54 +592,81 @@ class TestRobustOAuthClientProvider:
 
         async def _drive():
             await provider._initialize()
-            ok = await provider._handle_refresh_response(response)
-            assert ok is True
-            assert provider.context.current_tokens.refresh_token == "new-refresh"
+            return await provider._handle_refresh_response(response)
+
+        assert anyio.run(_drive) is True
+        assert provider.context.current_tokens.refresh_token == "new-refresh"
+        assert store.load().tokens.refresh_token == "new-refresh"
+
+    def test_listener_closed_when_flow_ends_without_login(self):
+        """A 403 that is not a scope step-up starts no login; the listener
+        prepared for it must not outlive the flow."""
+        import anyio
+
+        httpx = _sdk_httpx()
+        provider = mcp2cli.build_oauth_provider(URL)
+        prepared = []
+        original = provider._prepare_login
+
+        async def _spy():
+            await original()
+            prepared.append(provider._listener)
+
+        provider._prepare_login = _spy
+
+        async def _drive():
+            request = httpx.Request("GET", URL)
+            flow = provider.async_auth_flow(request)
+            outbound = await flow.__anext__()
+            while True:
+                try:
+                    outbound = await flow.asend(
+                        httpx.Response(403, request=outbound)
+                    )
+                except StopAsyncIteration:
+                    return
 
         anyio.run(_drive)
+        assert len(prepared) == 1
+        assert prepared[0] is not None
+        assert provider._listener is None
 
 
 class TestRobustClientCredentialsProvider:
-    """Behavior of the client-credentials provider subclass (issue #57)."""
+    """Behaviour of the client-credentials provider subclass (issue #57)."""
 
-    def test_initialize_restores_token_expiry_from_sidecar(self, tmp_path, monkeypatch):
+    def test_initialize_restores_token_expiry(self):
         """A fresh process using the client-credentials flow restores the
         persisted expiry, so an expired access token fails is_token_valid()
         and re-auth happens proactively instead of after a wasted 401."""
-        import time
-        import anyio
-        from mcp.shared.auth import OAuthToken
-
-        monkeypatch.setattr(mcp2cli, "OAUTH_DIR", tmp_path / "oauth")
-        storage = mcp2cli.FileTokenStorage("https://example.com/mcp")
-
-        async def _setup():
-            await storage.set_tokens(
-                OAuthToken(
-                    access_token="stale",
-                    token_type="Bearer",
-                    expires_in=3600,
-                )
-            )
-            storage._tokens_meta_path.write_text(
-                json.dumps({"expires_at": time.time() - 60})
-            )
-
-        anyio.run(_setup)
-
-        provider = mcp2cli.build_oauth_provider(
-            "https://example.com/mcp",
+        _seed(
             client_id="my-id",
-            client_secret="my-secret",
+            tokens=_tokens(access_token="stale", refresh_token=None),
+            expires_at=time.time() - 60,
+        )
+        provider = mcp2cli.build_oauth_provider(
+            URL, client_id="my-id", client_secret="my-secret"
         )
 
-        async def _drive():
-            await provider._initialize()
-            assert provider.context.token_expiry_time is not None
-            assert provider.context.token_expiry_time < time.time()
-            assert not provider.context.is_token_valid()
+        _initialize(provider)
 
-        anyio.run(_drive)
+        assert provider.context.current_tokens.access_token == "stale"
+        assert provider.context.token_expiry_time is not None
+        assert provider.context.token_expiry_time < time.time()
+        assert not provider.context.is_token_valid()
+
+    def test_tokens_saved_without_the_secret(self):
+        import anyio
+
+        provider = mcp2cli.build_oauth_provider(
+            URL, client_id="my-id", client_secret="my-secret"
+        )
+        anyio.run(provider.context.storage.set_tokens, _tokens(refresh_token=None))
+
+        store = _store()
+        assert "my-secret" not in store.record_path.read_text()
+        assert store.load().client_id == "my-id"
+        assert store.load().client is None
 
 
 class TestBuildOAuthProvider:
@@ -588,7 +674,7 @@ class TestBuildOAuthProvider:
 
     def test_client_credentials_returns_provider(self):
         provider = mcp2cli.build_oauth_provider(
-            "https://example.com/mcp",
+            URL,
             client_id="my-id",
             client_secret="my-secret",
             scope="read write",
@@ -596,112 +682,85 @@ class TestBuildOAuthProvider:
         from mcp.client.auth.extensions.client_credentials import ClientCredentialsOAuthProvider
 
         assert isinstance(provider, ClientCredentialsOAuthProvider)
+        assert isinstance(provider.context.storage, mcp2cli.RecordTokenStorage)
 
     def test_auth_code_returns_provider(self):
-        provider = mcp2cli.build_oauth_provider(
-            "https://example.com/mcp",
-            scope="read",
-        )
+        provider = mcp2cli.build_oauth_provider(URL, scope="read")
         from mcp.client.auth.oauth2 import OAuthClientProvider
 
         assert isinstance(provider, OAuthClientProvider)
+        assert isinstance(provider.context.storage, mcp2cli.RecordTokenStorage)
 
     def test_auth_code_uses_custom_redirect_uri(self):
         """When redirect_uri is given the provider uses it verbatim."""
         from mcp.client.auth.oauth2 import OAuthClientProvider
 
         custom_uri = "http://localhost:19876/oauth/callback"
-        provider = mcp2cli.build_oauth_provider(
-            "https://example.com/mcp",
-            redirect_uri=custom_uri,
-        )
+        provider = mcp2cli.build_oauth_provider(URL, redirect_uri=custom_uri)
         assert isinstance(provider, OAuthClientProvider)
-        redirect_uris = [str(u) for u in provider.context.client_metadata.redirect_uris]
-        assert custom_uri in redirect_uris
+        assert _redirect_uris(provider) == [custom_uri]
 
     def test_redirect_uri_https_rejected(self):
         with pytest.raises(SystemExit):
-            mcp2cli.build_oauth_provider(
-                "https://example.com/mcp",
-                redirect_uri="https://localhost:3334/callback",
-            )
+            mcp2cli.build_oauth_provider(URL, redirect_uri="https://localhost:3334/callback")
 
     def test_redirect_uri_no_port_rejected(self):
         with pytest.raises(SystemExit):
-            mcp2cli.build_oauth_provider(
-                "https://example.com/mcp",
-                redirect_uri="http://localhost/callback",
-            )
+            mcp2cli.build_oauth_provider(URL, redirect_uri="http://localhost/callback")
 
     def test_redirect_uri_non_loopback_rejected(self):
         with pytest.raises(SystemExit):
-            mcp2cli.build_oauth_provider(
-                "https://example.com/mcp",
-                redirect_uri="http://example.com:3334/callback",
-            )
+            mcp2cli.build_oauth_provider(URL, redirect_uri="http://example.com:3334/callback")
 
     def test_redirect_uri_ipv6_loopback_accepted(self):
         """::1 (IPv6 loopback) should be accepted as a valid redirect host."""
         from mcp.client.auth.oauth2 import OAuthClientProvider
 
+        provider = mcp2cli.build_oauth_provider(URL, redirect_uri="http://[::1]:19878/callback")
+        assert isinstance(provider, OAuthClientProvider)
+
+    def test_placeholder_redirect_when_nothing_registered(self):
+        """The real port is chosen only when a login starts."""
+        provider = mcp2cli.build_oauth_provider(URL)
+        assert _redirect_uris(provider) == ["http://127.0.0.1/callback"]
+
+    def test_registered_redirect_used_at_build(self):
+        """Issue #54: the registered redirect URI, port included, is kept."""
+        _seed(client_id="dcr-id", client=_registered_client())
+        provider = mcp2cli.build_oauth_provider(URL)
+        assert _redirect_uris(provider) == [REGISTERED_URI]
+
+    def test_explicit_redirect_uri_not_affected_by_registered(self):
+        _seed(client_id="dcr-id", client=_registered_client())
         provider = mcp2cli.build_oauth_provider(
-            "https://example.com/mcp",
-            redirect_uri="http://[::1]:19878/callback",
+            URL, redirect_uri="http://localhost:19890/callback"
         )
-        assert isinstance(provider, OAuthClientProvider)
+        assert _redirect_uris(provider) == ["http://localhost:19890/callback"]
 
-    def test_auth_code_random_port_when_no_redirect_uri(self, tmp_path, monkeypatch):
-        """Without redirect_uri and no cached client, _find_free_port() is called and the default URI is built."""
-        # Isolate OAUTH_DIR so no stale client.json interferes
-        monkeypatch.setattr(mcp2cli, "OAUTH_DIR", tmp_path / "oauth")
-
-        called_with = []
-
-        original = mcp2cli._find_free_port
-
-        def patched():
-            port = original()
-            called_with.append(port)
-            return port
-
-        monkeypatch.setattr(mcp2cli, "_find_free_port", patched)
-        from mcp.client.auth.oauth2 import OAuthClientProvider
-
-        provider = mcp2cli.build_oauth_provider("https://example.com/mcp")
-        assert isinstance(provider, OAuthClientProvider)
-        assert len(called_with) == 1
-        expected_uri = f"http://127.0.0.1:{called_with[0]}/callback"
-        redirect_uris = [str(u) for u in provider.context.client_metadata.redirect_uris]
-        assert expected_uri in redirect_uris
-
-    def test_client_id_only_preseeds_storage(self, tmp_path, monkeypatch):
-        """client_id without client_secret pre-seeds client.json to skip DCR."""
-        monkeypatch.setattr(mcp2cli, "OAUTH_DIR", tmp_path / "oauth")
-        from mcp.client.auth.oauth2 import OAuthClientProvider
+    def test_client_id_only_is_a_static_public_client(self):
+        """client_id without client_secret skips DCR, and is never written."""
+        import anyio
 
         provider = mcp2cli.build_oauth_provider(
-            "https://example.com/mcp",
+            URL,
             client_id="pre-configured-id",
             redirect_uri="http://localhost:19877/oauth/callback",
         )
-        assert isinstance(provider, OAuthClientProvider)
+        client = anyio.run(provider.context.storage.get_client_info)
+        assert client.client_id == "pre-configured-id"
+        assert client.client_secret is None
+        assert client.token_endpoint_auth_method == "none"
+        assert [str(u) for u in client.redirect_uris] == ["http://localhost:19877/oauth/callback"]
+        assert _store().load() is None
 
-        storage = mcp2cli.FileTokenStorage("https://example.com/mcp")
-        assert storage._client_path.exists()
-        import json
-        data = json.loads(storage._client_path.read_text())
-        assert data["client_id"] == "pre-configured-id"
-        assert data.get("client_secret") is None
-        assert data.get("token_endpoint_auth_method") == "none"
-
-    def test_flow_authorization_code_with_secret_returns_auth_code_provider(self, tmp_path, monkeypatch):
+    def test_flow_authorization_code_with_secret_returns_auth_code_provider(self):
         """flow='authorization_code' with both client_id and client_secret
         must return OAuthClientProvider (not ClientCredentialsOAuthProvider)."""
-        monkeypatch.setattr(mcp2cli, "OAUTH_DIR", tmp_path / "oauth")
         from mcp.client.auth.oauth2 import OAuthClientProvider
+        from mcp.client.auth.extensions.client_credentials import ClientCredentialsOAuthProvider
 
         provider = mcp2cli.build_oauth_provider(
-            "https://example.com/mcp",
+            URL,
             client_id="my-id",
             client_secret="my-secret",
             scope="read write",
@@ -709,36 +768,32 @@ class TestBuildOAuthProvider:
             flow="authorization_code",
         )
         assert isinstance(provider, OAuthClientProvider)
+        assert not isinstance(provider, ClientCredentialsOAuthProvider)
 
-    def test_flow_authorization_code_preseeds_confidential_client(self, tmp_path, monkeypatch):
-        """flow='authorization_code' with client_secret pre-seeds storage with
-        client_secret_post auth method."""
-        monkeypatch.setattr(mcp2cli, "OAUTH_DIR", tmp_path / "oauth")
+    def test_flow_authorization_code_confidential_client(self):
+        """flow='authorization_code' with client_secret uses client_secret_post,
+        and the secret stays in memory."""
+        import anyio
 
-        mcp2cli.build_oauth_provider(
-            "https://example.com/mcp",
+        provider = mcp2cli.build_oauth_provider(
+            URL,
             client_id="slack-client-id",
             client_secret="slack-client-secret",
             redirect_uri="http://localhost:19880/callback",
             flow="authorization_code",
         )
-
-        storage = mcp2cli.FileTokenStorage("https://example.com/mcp")
-        assert storage._client_path.exists()
-        data = json.loads(storage._client_path.read_text())
-        assert data["client_id"] == "slack-client-id"
-        assert data["client_secret"] == "slack-client-secret"
-        assert data["token_endpoint_auth_method"] == "client_secret_post"
+        client = anyio.run(provider.context.storage.get_client_info)
+        assert client.client_id == "slack-client-id"
+        assert client.client_secret == "slack-client-secret"
+        assert client.token_endpoint_auth_method == "client_secret_post"
+        assert _store().load() is None
 
     def test_flow_auto_with_id_and_secret_returns_client_credentials(self):
         """flow='auto' (default) with both id+secret → client credentials."""
         from mcp.client.auth.extensions.client_credentials import ClientCredentialsOAuthProvider
 
         provider = mcp2cli.build_oauth_provider(
-            "https://example.com/mcp",
-            client_id="my-id",
-            client_secret="my-secret",
-            flow="auto",
+            URL, client_id="my-id", client_secret="my-secret", flow="auto"
         )
         assert isinstance(provider, ClientCredentialsOAuthProvider)
 
@@ -747,10 +802,7 @@ class TestBuildOAuthProvider:
         from mcp.client.auth.extensions.client_credentials import ClientCredentialsOAuthProvider
 
         provider = mcp2cli.build_oauth_provider(
-            "https://example.com/mcp",
-            client_id="my-id",
-            client_secret="my-secret",
-            flow="client_credentials",
+            URL, client_id="my-id", client_secret="my-secret", flow="client_credentials"
         )
         assert isinstance(provider, ClientCredentialsOAuthProvider)
 
@@ -888,7 +940,7 @@ class TestCallbackHandler:
 class TestLocalListenerCallbackResult:
     """The default flow's callback_handler, driven by a real redirect request.
 
-    ``build_oauth_provider`` binds the loopback listener; the handler serves one
+    ``_prepare_login`` binds the loopback listener; the handler serves one
     request and turns it into whatever the installed SDK expects. These tests
     issue the redirect over HTTP the way a browser would, so the whole path --
     handler, class state, result construction -- is exercised.
@@ -903,6 +955,7 @@ class TestLocalListenerCallbackResult:
 
         import anyio
 
+        anyio.run(provider._prepare_login)
         redirect_uri = str(provider.context.client_metadata.redirect_uris[0])
         port = urlparse(redirect_uri).port
         # The socket is already listening (HTTPServer binds in its
@@ -919,11 +972,10 @@ class TestLocalListenerCallbackResult:
         finally:
             redirect.join(timeout=5)
 
-    def test_redirect_with_iss_is_forwarded(self, tmp_path, monkeypatch):
+    def test_redirect_with_iss_is_forwarded(self):
         """RFC 9207: an issuer that reaches the listener must reach the SDK, or
         the flow dies with 'Authorization response missing iss parameter'."""
-        monkeypatch.setattr(mcp2cli, "OAUTH_DIR", tmp_path / "oauth")
-        provider = mcp2cli.build_oauth_provider("https://example.com/mcp")
+        provider = mcp2cli.build_oauth_provider(URL)
 
         result = self._drive(
             provider,
@@ -934,172 +986,16 @@ class TestLocalListenerCallbackResult:
         if _SDK_CARRIES_ISS:
             assert result.iss == "https://issuer.example.com"
 
-    def test_redirect_without_iss_stays_absent(self, tmp_path, monkeypatch):
+    def test_redirect_without_iss_stays_absent(self):
         """Servers that omit iss must not be handed an empty one: the SDK only
         rejects a missing issuer when the metadata advertised it."""
-        monkeypatch.setattr(mcp2cli, "OAUTH_DIR", tmp_path / "oauth")
-        provider = mcp2cli.build_oauth_provider("https://example.com/mcp")
+        provider = mcp2cli.build_oauth_provider(URL)
 
         result = self._drive(provider, "code=plain-code&state=plain-state")
 
         assert _code_state(result) == ("plain-code", "plain-state")
         if _SDK_CARRIES_ISS:
             assert result.iss is None
-
-
-class TestCachedRedirectUriReuse:
-    """Tests for issue #54 fix: reuse cached redirect_uri when port is free."""
-
-    def test_no_cache_picks_random_port(self, tmp_path, monkeypatch):
-        """When no client.json exists, a random port is chosen as before."""
-        monkeypatch.setattr(mcp2cli, "OAUTH_DIR", tmp_path / "oauth")
-
-        # Ensure no cached client
-        storage = mcp2cli.FileTokenStorage("https://example.com/mcp")
-        assert not storage._client_path.exists()
-
-        provider = mcp2cli.build_oauth_provider("https://example.com/mcp")
-        redirect_uris = [str(u) for u in provider.context.client_metadata.redirect_uris]
-        # Should be a loopback URI with some port
-        assert len(redirect_uris) == 1
-        assert redirect_uris[0].startswith("http://127.0.0.1:")
-        assert redirect_uris[0].endswith("/callback")
-
-    def test_cached_redirect_uri_reused(self, tmp_path, monkeypatch):
-        """When client.json exists with a redirect_uri, that port is reused."""
-        import anyio
-        from mcp.shared.auth import OAuthClientInformationFull
-
-        monkeypatch.setattr(mcp2cli, "OAUTH_DIR", tmp_path / "oauth")
-        storage = mcp2cli.FileTokenStorage("https://example.com/mcp")
-
-        # Pick a port that is free right now
-        port = mcp2cli._find_free_port()
-
-        async def _seed():
-            await storage.set_client_info(
-                OAuthClientInformationFull(
-                    client_id="cached-dcr-id",
-                    redirect_uris=[f"http://127.0.0.1:{port}/callback"],
-                )
-            )
-
-        anyio.run(_seed)
-
-        # Now build the provider — should reuse the cached port
-        provider = mcp2cli.build_oauth_provider("https://example.com/mcp")
-        redirect_uris = [str(u) for u in provider.context.client_metadata.redirect_uris]
-        assert redirect_uris[0] == f"http://127.0.0.1:{port}/callback"
-
-    def test_cached_redirect_uri_port_taken_falls_back(self, tmp_path, monkeypatch):
-        """When the cached port is occupied, clear client.json and pick a new port."""
-        import anyio
-        import socket
-        from mcp.shared.auth import OAuthClientInformationFull
-
-        monkeypatch.setattr(mcp2cli, "OAUTH_DIR", tmp_path / "oauth")
-        storage = mcp2cli.FileTokenStorage("https://example.com/mcp")
-
-        # Use a port that we'll hold open
-        blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        blocker.bind(("127.0.0.1", 0))
-        taken_port = blocker.getsockname()[1]
-
-        async def _seed():
-            await storage.set_client_info(
-                OAuthClientInformationFull(
-                    client_id="cached-dcr-id",
-                    redirect_uris=[f"http://127.0.0.1:{taken_port}/callback"],
-                )
-            )
-
-        anyio.run(_seed)
-
-        # Build provider while port is still held
-        provider = mcp2cli.build_oauth_provider("https://example.com/mcp")
-        redirect_uris = [str(u) for u in provider.context.client_metadata.redirect_uris]
-
-        # Should NOT be the taken port
-        assert redirect_uris[0] != f"http://127.0.0.1:{taken_port}/callback"
-        # Should still be a valid callback URI
-        assert redirect_uris[0].startswith("http://127.0.0.1:")
-        assert redirect_uris[0].endswith("/callback")
-
-        # client.json should have been cleared (stale)
-        assert not storage._client_path.exists()
-
-        blocker.close()
-
-    def test_get_cached_redirect_uri_no_file(self, tmp_path, monkeypatch):
-        """_get_cached_redirect_uri returns None when client.json absent."""
-        monkeypatch.setattr(mcp2cli, "OAUTH_DIR", tmp_path / "oauth")
-        storage = mcp2cli.FileTokenStorage("https://example.com/mcp")
-        assert mcp2cli._get_cached_redirect_uri(storage) is None
-
-    def test_get_cached_redirect_uri_with_file(self, tmp_path, monkeypatch):
-        """_get_cached_redirect_uri reads the first redirect_uri from client.json."""
-        monkeypatch.setattr(mcp2cli, "OAUTH_DIR", tmp_path / "oauth")
-        storage = mcp2cli.FileTokenStorage("https://example.com/mcp")
-        storage._client_path.write_text(
-            json.dumps({"redirect_uris": ["http://127.0.0.1:43210/callback"]})
-        )
-        assert mcp2cli._get_cached_redirect_uri(storage) == "http://127.0.0.1:43210/callback"
-
-    def test_get_cached_redirect_uri_corrupt_file(self, tmp_path, monkeypatch):
-        """_get_cached_redirect_uri returns None for corrupt client.json."""
-        monkeypatch.setattr(mcp2cli, "OAUTH_DIR", tmp_path / "oauth")
-        storage = mcp2cli.FileTokenStorage("https://example.com/mcp")
-        storage._client_path.write_text("not json{{{")
-        assert mcp2cli._get_cached_redirect_uri(storage) is None
-
-    def test_get_cached_redirect_uri_empty_uris(self, tmp_path, monkeypatch):
-        """_get_cached_redirect_uri returns None when redirect_uris is empty."""
-        monkeypatch.setattr(mcp2cli, "OAUTH_DIR", tmp_path / "oauth")
-        storage = mcp2cli.FileTokenStorage("https://example.com/mcp")
-        storage._client_path.write_text(json.dumps({"redirect_uris": []}))
-        assert mcp2cli._get_cached_redirect_uri(storage) is None
-
-    def test_port_available_free_port(self):
-        """_port_available returns True for a free port."""
-        port = mcp2cli._find_free_port()
-        assert mcp2cli._port_available("127.0.0.1", port) is True
-
-    def test_port_available_taken_port(self):
-        """_port_available returns False for a taken port."""
-        import socket
-
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s.bind(("127.0.0.1", 0))
-        taken_port = s.getsockname()[1]
-        assert mcp2cli._port_available("127.0.0.1", taken_port) is False
-        s.close()
-
-    def test_explicit_redirect_uri_not_affected_by_cache(self, tmp_path, monkeypatch):
-        """An explicit redirect_uri is not overridden by a cached client."""
-        import anyio
-        from mcp.shared.auth import OAuthClientInformationFull
-
-        monkeypatch.setattr(mcp2cli, "OAUTH_DIR", tmp_path / "oauth")
-        storage = mcp2cli.FileTokenStorage("https://example.com/mcp")
-
-        async def _seed():
-            await storage.set_client_info(
-                OAuthClientInformationFull(
-                    client_id="cached-dcr-id",
-                    redirect_uris=["http://127.0.0.1:54321/callback"],
-                )
-            )
-
-        anyio.run(_seed)
-
-        # Pass an explicit redirect_uri — should be used as-is
-        provider = mcp2cli.build_oauth_provider(
-            "https://example.com/mcp",
-            redirect_uri="http://localhost:19890/callback",
-        )
-        redirect_uris = [str(u) for u in provider.context.client_metadata.redirect_uris]
-        assert "http://localhost:19890/callback" in redirect_uris
-        assert "http://127.0.0.1:54321/callback" not in redirect_uris
 
 
 class TestParseOAuthCallbackInput:
@@ -1214,22 +1110,19 @@ class TestPromptOAuthCallback:
 class TestManualCallbackProvider:
     """--oauth-manual-callback binds no local listener (issue #71)."""
 
-    def test_manual_callback_binds_no_local_server(self, tmp_path, monkeypatch):
-        monkeypatch.setattr(mcp2cli, "OAUTH_DIR", tmp_path / "oauth")
+    def test_manual_callback_binds_no_local_server(self, monkeypatch):
+        import anyio
 
-        def _explode(*args, **kwargs):
-            raise AssertionError("manual callback must not bind a local HTTP server")
-
-        monkeypatch.setattr(mcp2cli, "HTTPServer", _explode)
+        monkeypatch.setattr(mcp2cli, "HTTPServer", _no_http_server)
         from mcp.client.auth.oauth2 import OAuthClientProvider
 
-        provider = mcp2cli.build_oauth_provider(
-            "https://example.com/mcp", manual_callback=True
-        )
+        provider = mcp2cli.build_oauth_provider(URL, manual_callback=True)
         assert isinstance(provider, OAuthClientProvider)
+        anyio.run(provider._prepare_login)
 
-    def test_default_flow_still_binds_a_server(self, tmp_path, monkeypatch):
-        monkeypatch.setattr(mcp2cli, "OAUTH_DIR", tmp_path / "oauth")
+    def test_default_flow_binds_a_server_only_when_login_starts(self, monkeypatch):
+        import anyio
+
         original = mcp2cli.HTTPServer
         servers = []
 
@@ -1240,33 +1133,29 @@ class TestManualCallbackProvider:
 
         monkeypatch.setattr(mcp2cli, "HTTPServer", _spy)
         try:
-            mcp2cli.build_oauth_provider("https://example.com/mcp")
+            provider = mcp2cli.build_oauth_provider(URL)
+            assert servers == []
+            anyio.run(provider._prepare_login)
             assert len(servers) == 1
         finally:
             for server in servers:
                 server.server_close()
 
-    def test_manual_callback_handler_reads_stdin(self, tmp_path, monkeypatch):
+    def test_manual_callback_handler_reads_stdin(self, monkeypatch):
         import anyio
 
-        monkeypatch.setattr(mcp2cli, "OAUTH_DIR", tmp_path / "oauth")
-        provider = mcp2cli.build_oauth_provider(
-            "https://example.com/mcp", manual_callback=True
-        )
+        provider = mcp2cli.build_oauth_provider(URL, manual_callback=True)
         monkeypatch.setattr(
             sys, "stdin", io.StringIO("http://127.0.0.1:1/callback?code=zz&state=yy\n")
         )
         assert _code_state(anyio.run(provider.context.callback_handler)) == ("zz", "yy")
 
-    def test_manual_callback_handler_forwards_iss(self, tmp_path, monkeypatch):
+    def test_manual_callback_handler_forwards_iss(self, monkeypatch):
         """Servers that send iss (RFC 9207) fail the token exchange unless the
         handler forwards it to the SDK."""
         import anyio
 
-        monkeypatch.setattr(mcp2cli, "OAUTH_DIR", tmp_path / "oauth")
-        provider = mcp2cli.build_oauth_provider(
-            "https://example.com/mcp", manual_callback=True
-        )
+        provider = mcp2cli.build_oauth_provider(URL, manual_callback=True)
         monkeypatch.setattr(
             sys,
             "stdin",
@@ -1282,16 +1171,13 @@ class TestManualCallbackProvider:
             assert result.iss == "https://issuer.example.com"
 
     def test_manual_redirect_handler_prints_url_and_skips_browser(
-        self, tmp_path, monkeypatch, capsys
+        self, monkeypatch, capsys
     ):
         import anyio
 
-        monkeypatch.setattr(mcp2cli, "OAUTH_DIR", tmp_path / "oauth")
         opened = []
         monkeypatch.setattr(mcp2cli.webbrowser, "open", opened.append)
-        provider = mcp2cli.build_oauth_provider(
-            "https://example.com/mcp", manual_callback=True
-        )
+        provider = mcp2cli.build_oauth_provider(URL, manual_callback=True)
         auth_url = "https://auth.example.com/authorize?client_id=x"
         anyio.run(provider.context.redirect_handler, auth_url)
         err = capsys.readouterr().err
@@ -1323,12 +1209,13 @@ class TestManualCallbackProvider:
 class TestManualCallbackEndToEnd:
     """The pasted URL must actually complete the PKCE exchange (issue #71)."""
 
-    def test_pasted_callback_completes_token_exchange(self, tmp_path, monkeypatch):
+    def test_pasted_callback_completes_token_exchange(self, monkeypatch):
         import anyio
 
         httpx = _sdk_httpx()
+        # The redirect URI is settled at the 401, before registration.
+        monkeypatch.setattr(mcp2cli, "_find_free_port", lambda: 45679)
 
-        monkeypatch.setattr(mcp2cli, "OAUTH_DIR", tmp_path / "oauth")
         provider = mcp2cli.build_oauth_provider(
             "https://as.example.com/mcp", manual_callback=True
         )
@@ -1351,6 +1238,7 @@ class TestManualCallbackEndToEnd:
         provider.context.redirect_handler = redirect_handler
 
         token_forms = []
+        registered_redirects = []
 
         def respond(request):
             path = request.url.path
@@ -1382,6 +1270,7 @@ class TestManualCallbackEndToEnd:
                 }
             elif path == "/register":
                 body = json.loads(request.content)
+                registered_redirects.append(body["redirect_uris"])
                 return httpx.Response(
                     201,
                     json={
@@ -1421,3 +1310,11 @@ class TestManualCallbackEndToEnd:
         assert token_forms[0].get("code") == "THE-CODE"
         assert token_forms[0].get("code_verifier"), "PKCE verifier must be sent"
         assert final.headers.get("authorization") == "Bearer TOKEN-OK"
+        callback = "http://127.0.0.1:45679/callback"
+        assert registered_redirects == [[callback]]
+        assert token_forms[0].get("redirect_uri") == callback
+        record = _store("https://as.example.com/mcp").load()
+        assert record.client.client_id == "dcr-client"
+        assert record.client_id == "dcr-client"
+        assert record.tokens.access_token == "TOKEN-OK"
+        assert record.expires_at is not None

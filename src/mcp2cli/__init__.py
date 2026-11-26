@@ -30,12 +30,18 @@ from dataclasses import dataclass, field
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
 from mcp2cli.fsutil import atomic_write_text
+from typing import TYPE_CHECKING
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from datetime import datetime, timezone
 
 import anyio
 import httpx
+
+if TYPE_CHECKING:
+    from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
+
+    from mcp2cli.auth_store import AuthRecord, AuthStore
 
 IS_WINDOWS = os.name == "nt"
 
@@ -971,98 +977,106 @@ def _resolve_sort_mode(explicit_sort: str | None, source_hash: str) -> str:
 # OAuth support
 # ---------------------------------------------------------------------------
 
-OAUTH_DIR = CACHE_DIR / "oauth"
+_PLACEHOLDER_REDIRECT_URI = "http://127.0.0.1/callback"
 
 
-class FileTokenStorage:
-    """File-based token storage for OAuth tokens and client info.
+class RecordTokenStorage:
+    """The SDK's ``TokenStorage`` over one :class:`AuthRecord` per server.
 
-    Persists an absolute ``expires_at`` timestamp alongside ``tokens.json``
-    (in ``tokens_meta.json``) so that on a fresh process the SDK can tell an
-    access token has expired and trigger a refresh, rather than blindly
-    re-sending the stale Bearer and falling through to a full re-auth that
-    reuses a possibly-forgotten DCR client_id (issue #50).
+    A client id and secret given on the command line (the static client) live
+    in memory only and are never written. The record holds a dynamically
+    registered client, the tokens, the client they were issued to, and their
+    absolute expiry, which the SDK's own ``OAuthToken`` cannot carry across
+    processes (issues #50 and #57).
     """
 
-    def __init__(self, server_url: str):
-        key = hashlib.sha256(server_url.encode()).hexdigest()[:16]
-        self._dir = OAUTH_DIR / key
-        self._dir.mkdir(parents=True, exist_ok=True)
-        self._tokens_path = self._dir / "tokens.json"
-        self._tokens_meta_path = self._dir / "tokens_meta.json"
-        self._client_path = self._dir / "client.json"
+    def __init__(
+        self, store: AuthStore, static_client: OAuthClientInformationFull | None
+    ) -> None:
+        self.store = store
+        self.memory_only = False  # True: writes update the in-memory record only
+        self._static_client = static_client
+        self._record = self._read()
 
-    async def get_tokens(self):
-        from mcp.shared.auth import OAuthToken
+    def _read(self) -> AuthRecord:
+        from mcp2cli.auth_store import AuthRecord
 
-        if not self._tokens_path.exists():
+        return self.store.load() or AuthRecord(server_url=self.store.server_url)
+
+    def _commit(self, record: AuthRecord) -> None:
+        self._record = record
+        if not self.memory_only:
+            self.store.save(record)
+
+    def reload(self) -> None:
+        """Re-read the record from disk."""
+        self._record = self._read()
+
+    @property
+    def client_id(self) -> str | None:
+        """The static client's id, else the registered client's id."""
+        if self._static_client is not None:
+            return self._static_client.client_id
+        if self._record.client is not None:
+            return self._record.client.client_id
+        return None
+
+    @property
+    def expires_at(self) -> float | None:
+        if self._record.tokens_for(self.client_id) is None:
             return None
-        try:
-            data = json.loads(self._tokens_path.read_text())
-            return OAuthToken(**data)
-        except Exception:
+        return self._record.expires_at
+
+    @property
+    def registered_redirect_uri(self) -> str | None:
+        """First redirect URI of the record's registered client (issue #54)."""
+        client = self._record.client
+        if client is None or not client.redirect_uris:
             return None
+        return str(client.redirect_uris[0])
 
-    async def set_tokens(self, tokens) -> None:
-        self._tokens_path.write_text(tokens.model_dump_json())
-        # Persist an absolute expiry timestamp so we can detect on a
-        # later process start that the access token has expired.
-        if tokens.expires_in is not None:
-            try:
-                meta = {"expires_at": time.time() + float(tokens.expires_in)}
-                self._tokens_meta_path.write_text(json.dumps(meta))
-            except Exception:
-                pass
-        else:
-            # No expiry info; drop any stale meta sidecar.
-            try:
-                self._tokens_meta_path.unlink()
-            except FileNotFoundError:
-                pass
+    async def get_tokens(self) -> OAuthToken | None:
+        return self._record.tokens_for(self.client_id)
 
-    def get_expires_at(self) -> float | None:
-        """Return the absolute expiry timestamp persisted alongside tokens.
+    async def set_tokens(self, tokens: OAuthToken) -> None:
+        expires_at = (
+            None if tokens.expires_in is None else time.time() + tokens.expires_in
+        )
+        self._commit(
+            self._record.model_copy(
+                update={
+                    "tokens": tokens,
+                    "expires_at": expires_at,
+                    "client_id": self.client_id,
+                }
+            )
+        )
 
-        Returns None when no sidecar exists (older caches or tokens without
-        an ``expires_in`` value).
-        """
-        if not self._tokens_meta_path.exists():
-            return None
-        try:
-            data = json.loads(self._tokens_meta_path.read_text())
-            value = data.get("expires_at")
-            return float(value) if value is not None else None
-        except Exception:
-            return None
+    async def get_client_info(self) -> OAuthClientInformationFull | None:
+        if self._static_client is not None:
+            return self._static_client
+        return self._record.client
 
-    def clear_tokens(self) -> None:
-        """Remove persisted tokens and their expiry sidecar."""
-        for path in (self._tokens_path, self._tokens_meta_path):
-            try:
-                path.unlink()
-            except FileNotFoundError:
-                pass
+    async def set_client_info(self, client_info: OAuthClientInformationFull) -> None:
+        if self._static_client is not None:
+            return
+        self._commit(self._record.model_copy(update={"client": client_info}))
 
-    def clear_client_info(self) -> None:
-        """Remove persisted DCR client info so a fresh registration runs."""
-        try:
-            self._client_path.unlink()
-        except FileNotFoundError:
-            pass
+    def clear_grant(self) -> None:
+        """Drop the tokens and the dynamically registered client."""
+        self._commit(
+            self._record.model_copy(
+                update={
+                    "client": None,
+                    "client_id": None,
+                    "tokens": None,
+                    "expires_at": None,
+                }
+            )
+        )
 
-    async def get_client_info(self):
-        from mcp.shared.auth import OAuthClientInformationFull
-
-        if not self._client_path.exists():
-            return None
-        try:
-            data = json.loads(self._client_path.read_text())
-            return OAuthClientInformationFull(**data)
-        except Exception:
-            return None
-
-    async def set_client_info(self, client_info) -> None:
-        self._client_path.write_text(client_info.model_dump_json())
+    def set_static_client(self, client: OAuthClientInformationFull) -> None:
+        self._static_client = client
 
 
 class _CallbackHandler(BaseHTTPRequestHandler):
@@ -1111,6 +1125,25 @@ def _find_free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
+
+
+def _bind_callback_server(host: str, port: int) -> HTTPServer:
+    """Bind the loopback listener for the OAuth redirect; port 0 picks one.
+
+    Resets the handler's captured state, so each listener starts clean.
+    """
+    _CallbackHandler.auth_code = None
+    _CallbackHandler.state = None
+    _CallbackHandler.iss = None
+    _CallbackHandler.error = None
+    _CallbackHandler.done = threading.Event()
+    if host == "::1":
+
+        class _IPv6HTTPServer(HTTPServer):
+            address_family = socket.AF_INET6
+
+        return _IPv6HTTPServer((host, port), _CallbackHandler)
+    return HTTPServer((host, port), _CallbackHandler)
 
 
 def _parse_oauth_callback_input(text: str) -> tuple[str, str, str | None]:
@@ -1178,60 +1211,6 @@ def _prompt_oauth_callback(attempts: int = 3) -> tuple[str, str, str | None]:
             print(f"{exc} ({remaining} attempt(s) left)", file=sys.stderr)
 
 
-def _get_cached_redirect_uri(storage: "FileTokenStorage") -> str | None:
-    """Return the cached client's redirect_uri, if any.
-
-    Reads client.json from disk without async. Returns None when
-    no cached client exists or the redirect_uri cannot be parsed.
-
-    Used by build_oauth_provider to reuse the registered redirect
-    port from a prior DCR run (issue #54).
-    """
-    if not storage._client_path.exists():
-        return None
-    try:
-        data = json.loads(storage._client_path.read_text())
-        uris = data.get("redirect_uris") or []
-        if uris:
-            return uris[0]
-    except Exception:
-        pass
-    return None
-
-
-def _port_available(host: str, port: int) -> bool:
-    """Check whether *port* is free on *host*.
-
-    Note: this is a best-effort probe — a TOCTOU race exists where another
-    process could bind the port between this check and the caller's use.
-    Callers must handle bind failures gracefully.
-    """
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.bind((host, port))
-            return True
-    except OSError:
-        return False
-
-
-def _restore_token_expiry_from_sidecar(context) -> None:
-    """Recompute ``token_expiry_time`` from the persisted ``expires_at`` sidecar.
-
-    The upstream SDK's ``_initialize`` reloads ``current_tokens`` from disk but
-    never restores ``token_expiry_time`` — the persisted ``OAuthToken`` only
-    carries the relative ``expires_in``. Without this, ``is_token_valid()``
-    treats an already-expired access token as valid on a fresh process and
-    sends a stale Bearer, wasting a 401 round-trip before re-auth (issues #50
-    and #57). Shared by the authorization-code and client-credentials
-    providers.
-    """
-    storage = context.storage
-    if isinstance(storage, FileTokenStorage) and context.current_tokens:
-        expires_at = storage.get_expires_at()
-        if expires_at is not None:
-            context.token_expiry_time = expires_at
-
-
 def build_oauth_provider(
     server_url: str,
     *,
@@ -1258,14 +1237,24 @@ def build_oauth_provider(
     - ``"client_credentials"``: always use client credentials (requires both
       client_id and client_secret).
 
+    Building the provider binds, connects and writes nothing: credentials
+    are read from the record, and the callback listener and its port are
+    settled only when a login starts (``_prepare_login``).
+
     redirect_uri controls the full callback URL (scheme, host, port, path).
-    When None, defaults to http://127.0.0.1:<random-free-port>/callback.
+    When None, a registered client keeps its registered redirect URI and
+    otherwise http://127.0.0.1:<free-port>/callback is used.
 
     manual_callback skips the local callback server entirely and reads the
     redirect URL from stdin instead, for hosts where the browser runs on a
     different machine (issue #71).
     """
-    storage = FileTokenStorage(server_url)
+    from mcp.shared.auth import OAuthClientInformationFull, OAuthClientMetadata
+    from pydantic import AnyUrl
+
+    from mcp2cli.auth_store import AuthStore
+
+    store = AuthStore(server_url)
 
     use_client_credentials = (
         flow == "client_credentials"
@@ -1277,20 +1266,31 @@ def build_oauth_provider(
             ClientCredentialsOAuthProvider,
         )
 
+        cc_storage = RecordTokenStorage(
+            store,
+            OAuthClientInformationFull(
+                client_id=client_id,
+                client_secret=client_secret,
+                redirect_uris=None,
+                grant_types=["client_credentials"],
+                token_endpoint_auth_method="client_secret_basic",
+                scope=scope,
+            ),
+        )
+
         class _RobustClientCredentialsProvider(ClientCredentialsOAuthProvider):
             """Client-credentials provider that restores expiry across restarts.
 
-            Issue #57: the upstream ``_initialize`` reloads tokens from disk
-            without recomputing ``token_expiry_time``, so an expired access
-            token looks valid after a process restart and a stale Bearer is
-            sent — triggering a 401 before the provider re-authenticates.
-            Restore the expiry from the sidecar so expired tokens are detected
-            proactively.
+            Issue #57: the upstream ``_initialize`` reloads tokens without
+            their absolute expiry, so an expired access token looks valid
+            after a process restart and a stale Bearer is sent — triggering a
+            401 before the provider re-authenticates. The record carries the
+            expiry, so expired tokens are detected proactively.
             """
 
             async def _initialize(self) -> None:
                 await super()._initialize()
-                _restore_token_expiry_from_sidecar(self.context)
+                self.context.token_expiry_time = cc_storage.expires_at
 
         # v2 renamed the `scopes` argument to `scope`.
         import inspect
@@ -1303,126 +1303,18 @@ def build_oauth_provider(
         )
         return _RobustClientCredentialsProvider(
             server_url=server_url,
-            storage=storage,
+            storage=cc_storage,
             client_id=client_id,
             client_secret=client_secret,
             **{scope_kwarg: scope},
         )
 
     from mcp.client.auth.oauth2 import OAuthClientProvider
-    from mcp.shared.auth import OAuthClientInformationFull, OAuthClientMetadata
-
-    class _RobustOAuthClientProvider(OAuthClientProvider):
-        """OAuthClientProvider with cross-process expiry + stale-DCR recovery.
-
-        Fixes for issue #50 — Atlassian "Internal Server Error" on next-day
-        OAuth calls. The upstream SDK has two gaps when state is reloaded
-        from disk in a new process:
-
-        1. ``_initialize`` reloads ``current_tokens`` from storage but never
-           recomputes ``token_expiry_time`` from the bare ``OAuthToken``
-           dump (which only carries ``expires_in``). An expired access
-           token therefore looks valid, is sent, and only the 401 fallback
-           runs — skipping the refresh-token grant entirely.
-
-        2. The 401 fallback re-uses the cached DCR ``client_id`` because
-           ``client_info`` was reloaded from disk; if the auth server has
-           since forgotten that registration, ``/authorize`` returns an
-           opaque 500 page rather than a clean ``invalid_client`` redirect
-           and the CLI hangs on the callback.
-
-        We patch both by restoring ``token_expiry_time`` from a sidecar
-        we persist in :class:`FileTokenStorage`, and — only when the token
-        endpoint *definitively* rejects the client or grant — by wiping the
-        cached ``client_info`` from disk and memory so the subsequent re-auth
-        performs fresh Dynamic Client Registration.
-
-        Issue #59: the wipe must NOT fire on a transient refresh failure (a
-        brief 5xx, clock skew, a momentarily-unhappy token endpoint). Erasing
-        ``client.json``/``tokens.json`` on a transient blip forces a full
-        interactive ``authorization_code`` consent on the next call, which
-        permanently bricks any headless/scheduled run that has no browser. We
-        therefore preserve the persisted OAuth state on anything that isn't a
-        clean ``invalid_client``/``invalid_grant`` so a later retry can refresh
-        again on its own.
-        """
-
-        async def _initialize(self) -> None:
-            await super()._initialize()
-            _restore_token_expiry_from_sidecar(self.context)
-
-        @staticmethod
-        async def _refresh_failure_is_definitive(response) -> bool:
-            """Return True only when a failed refresh means the cached client
-            or grant is genuinely dead and must be discarded to recover.
-
-            Distinguishes a definitive ``invalid_client`` / ``invalid_grant``
-            rejection (RFC 6749 §5.2) from a transient transport/server error.
-            Returns False — i.e. "keep the persisted state" — for a 5xx, a
-            malformed body, or any other failure a later retry might survive
-            (issue #59).
-            """
-            status = getattr(response, "status_code", None)
-            # Per RFC 6749 §5.2 a 401 from the token endpoint means client
-            # authentication failed (invalid_client) even when the body
-            # carries no machine-readable error code — definitive.
-            if status == 401:
-                return True
-            # Anything that isn't an OAuth 400/401 error response (notably a
-            # 5xx) is transient: keep the cache so the next run can retry.
-            if status != 400:
-                return False
-            try:
-                error = json.loads(await response.aread()).get("error")
-            except Exception:
-                # Unparseable body on a 400 — be conservative and preserve.
-                return False
-            return error in ("invalid_client", "invalid_grant", "unauthorized_client")
-
-        async def _handle_refresh_response(self, response) -> bool:
-            # Issue #58: RFC 6749 §5.1 permits a refresh response to omit
-            # refresh_token, in which case the previously issued one stays
-            # valid. The upstream SDK replaces current_tokens wholesale, so
-            # refresh_token becomes None and every later refresh fails for
-            # the lack of one. Remember the old token to carry it forward.
-            old_refresh_token = (
-                self.context.current_tokens.refresh_token
-                if self.context.current_tokens
-                else None
-            )
-            ok = await super()._handle_refresh_response(response)
-            if not ok:
-                # Refresh failed. Only when the token endpoint *definitively*
-                # rejects us (invalid_client / invalid_grant) do we wipe the
-                # cached DCR client_id + tokens so the subsequent 401 fallback
-                # performs a fresh registration instead of
-                # /authorize?client_id=<stale> → opaque 500 (issue #54).
-                #
-                # A transient failure (5xx, blip, clock skew) must NOT erase
-                # the cache — doing so would force an interactive consent that
-                # no headless/scheduled run can complete (issue #59). Leaving
-                # client.json/tokens.json in place lets the next run simply
-                # retry the refresh.
-                if await self._refresh_failure_is_definitive(response):
-                    self.context.client_info = None
-                    storage = self.context.storage
-                    if isinstance(storage, FileTokenStorage):
-                        storage.clear_client_info()
-                        storage.clear_tokens()
-                return ok
-            # Carry the prior refresh token forward when the server did not
-            # issue a new one, then re-persist so it survives a restart.
-            tokens = self.context.current_tokens
-            if tokens is not None and not tokens.refresh_token and old_refresh_token:
-                tokens = tokens.model_copy(update={"refresh_token": old_refresh_token})
-                self.context.current_tokens = tokens
-                storage = self.context.storage
-                if isinstance(storage, FileTokenStorage):
-                    await storage.set_tokens(tokens)
-            return ok
 
     _LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
 
+    explicit_host: str | None = None
+    explicit_port: int | None = None
     if redirect_uri is not None:
         parsed = urlparse(redirect_uri)
         if parsed.scheme != "http":
@@ -1446,70 +1338,239 @@ def build_oauth_provider(
                 file=sys.stderr,
             )
             sys.exit(1)
-        callback_host = parsed.hostname
-        port = parsed.port
-    else:
-        # Issue #54: When DCR is used without an explicit redirect_uri,
-        # _find_free_port() picks a new random port on every run.  If a
-        # cached client.json already exists (from a prior run), its
-        # registered redirect_uris[0] carries the ORIGINAL port.  Sending
-        # an auth request with a different port causes the auth server to
-        # reject the mismatch ("callback URL is invalid").
-        #
-        # Fix: reuse the cached redirect_uri if its port is still available.
-        # If the cached port is occupied (unlikely for loopback), clear the
-        # stale client so DCR re-registers with the fresh port.
-        cached_uri = _get_cached_redirect_uri(storage)
-        if cached_uri is not None:
-            from urllib.parse import urlparse as _urlparse
-            _parsed = _urlparse(cached_uri)
-            _cached_port = _parsed.port
-            _cached_host = _parsed.hostname or "127.0.0.1"
-            if _cached_port and _port_available(_cached_host, _cached_port):
-                callback_host = _cached_host
-                port = _cached_port
-                redirect_uri = cached_uri
-            else:
-                # Port no longer free — clear stale client and re-register
-                storage.clear_client_info()
-                port = _find_free_port()
-                callback_host = "127.0.0.1"
-                redirect_uri = f"http://127.0.0.1:{port}/callback"
-        else:
-            port = _find_free_port()
-            callback_host = "127.0.0.1"
-            redirect_uri = f"http://127.0.0.1:{port}/callback"
+        explicit_host = parsed.hostname
+        explicit_port = parsed.port
 
-    client_metadata = OAuthClientMetadata(
-        client_name=client_name,
-        redirect_uris=[redirect_uri],
-        grant_types=["authorization_code", "refresh_token"],
-        response_types=["code"],
-        scope=scope,
-    )
+    def static_client_for(uri: str) -> OAuthClientInformationFull | None:
+        """The caller-supplied client, which skips dynamic registration.
 
-    if client_id:
-        # Pre-seed storage with the caller-supplied client_id so the OAuth
-        # provider skips dynamic client registration entirely.  The write is
-        # synchronous (plain file I/O) so no async context is needed here.
-        #
-        # When a client_secret is provided (confidential client, e.g. Slack),
-        # include it and use client_secret_post so the token-endpoint request
-        # sends the secret in the POST body.
-        if client_secret:
-            auth_method = "client_secret_post"
-        else:
-            auth_method = "none"
-        pre_client_info = OAuthClientInformationFull(
+        With a client_secret (confidential client, e.g. Slack) the token
+        request sends the secret in the POST body (``client_secret_post``).
+        """
+        if not client_id:
+            return None
+        return OAuthClientInformationFull(
             client_id=client_id,
             client_secret=client_secret,
-            token_endpoint_auth_method=auth_method,
-            redirect_uris=[redirect_uri],
+            token_endpoint_auth_method=(
+                "client_secret_post" if client_secret else "none"
+            ),
+            redirect_uris=[AnyUrl(uri)],
             grant_types=["authorization_code", "refresh_token"],
             response_types=["code"],
             scope=scope,
         )
-        storage._client_path.write_text(pre_client_info.model_dump_json())
+
+    # Read-only: the record is loaded, nothing is written.
+    storage = RecordTokenStorage(store, None)
+    build_redirect_uri = (
+        redirect_uri or storage.registered_redirect_uri or _PLACEHOLDER_REDIRECT_URI
+    )
+    static_client = static_client_for(build_redirect_uri)
+    if static_client is not None:
+        storage.set_static_client(static_client)
+
+    class _RobustOAuthClientProvider(OAuthClientProvider):
+        """OAuthClientProvider over the record store, with stale-DCR recovery.
+
+        Fixes for issue #50 — Atlassian "Internal Server Error" on next-day
+        OAuth calls. The upstream SDK has two gaps when state is reloaded
+        in a new process:
+
+        1. ``_initialize`` reloads ``current_tokens`` from storage but never
+           recomputes ``token_expiry_time`` from the bare ``OAuthToken``
+           (which only carries ``expires_in``). An expired access token
+           therefore looks valid, is sent, and only the 401 fallback runs —
+           skipping the refresh-token grant entirely.
+
+        2. The 401 fallback re-uses the stored DCR ``client_id``; if the auth
+           server has since forgotten that registration, ``/authorize``
+           returns an opaque 500 page rather than a clean ``invalid_client``
+           redirect and the CLI hangs on the callback.
+
+        We restore ``token_expiry_time`` from the record's absolute expiry,
+        and — only when the token endpoint *definitively* rejects the client
+        or grant — clear the grant so the subsequent re-auth performs fresh
+        Dynamic Client Registration.
+
+        Issue #59: the wipe must NOT fire on a transient refresh failure (a
+        brief 5xx, clock skew, a momentarily-unhappy token endpoint). Erasing
+        the stored client and tokens on a transient blip forces a full
+        interactive ``authorization_code`` consent on the next call, which
+        permanently bricks any headless/scheduled run that has no browser. We
+        therefore preserve the record on anything that isn't a clean
+        ``invalid_client``/``invalid_grant`` so a later retry can refresh
+        again on its own.
+
+        Nothing is bound at build time: ``_prepare_login`` settles the
+        redirect URI and starts the callback listener when a login starts.
+        """
+
+        _listener: HTTPServer | None = None
+
+        async def _initialize(self) -> None:
+            await super()._initialize()
+            self.context.token_expiry_time = storage.expires_at
+
+        @staticmethod
+        async def _refresh_failure_is_definitive(response) -> bool:
+            """Return True only when a failed refresh means the stored client
+            or grant is genuinely dead and must be discarded to recover.
+
+            Distinguishes a definitive ``invalid_client`` / ``invalid_grant``
+            rejection (RFC 6749 §5.2) from a transient transport/server error.
+            Returns False — i.e. "keep the stored state" — for a 5xx, a
+            malformed body, or any other failure a later retry might survive
+            (issue #59).
+            """
+            status = getattr(response, "status_code", None)
+            # Per RFC 6749 §5.2 a 401 from the token endpoint means client
+            # authentication failed (invalid_client) even when the body
+            # carries no machine-readable error code — definitive.
+            if status == 401:
+                return True
+            # Anything that isn't an OAuth 400/401 error response (notably a
+            # 5xx) is transient: keep the record so the next run can retry.
+            if status != 400:
+                return False
+            try:
+                error = json.loads(await response.aread()).get("error")
+            except Exception:
+                # Unparseable body on a 400 — be conservative and preserve.
+                return False
+            return error in ("invalid_client", "invalid_grant", "unauthorized_client")
+
+        async def _handle_refresh_response(self, response) -> bool:
+            # Issue #58: RFC 6749 §5.1 permits a refresh response to omit
+            # refresh_token, in which case the previously issued one stays
+            # valid. The upstream SDK replaces current_tokens wholesale, so
+            # refresh_token becomes None and every later refresh fails for
+            # the lack of one. Remember the old token to carry it forward.
+            old_refresh_token = (
+                self.context.current_tokens.refresh_token
+                if self.context.current_tokens
+                else None
+            )
+            ok = await super()._handle_refresh_response(response)
+            if not ok:
+                # Refresh failed. Only when the token endpoint *definitively*
+                # rejects us (invalid_client / invalid_grant) do we clear the
+                # registered client and tokens so the subsequent 401 fallback
+                # performs a fresh registration instead of
+                # /authorize?client_id=<stale> → opaque 500 (issue #54).
+                #
+                # A transient failure (5xx, blip, clock skew) must NOT erase
+                # the record — doing so would force an interactive consent
+                # that no headless/scheduled run can complete (issue #59).
+                if await self._refresh_failure_is_definitive(response):
+                    self.context.client_info = None
+                    storage.clear_grant()
+                return ok
+            # Carry the prior refresh token forward when the server did not
+            # issue a new one, then re-persist so it survives a restart.
+            tokens = self.context.current_tokens
+            if tokens is not None and not tokens.refresh_token and old_refresh_token:
+                tokens = tokens.model_copy(update={"refresh_token": old_refresh_token})
+                self.context.current_tokens = tokens
+                await storage.set_tokens(tokens)
+            return ok
+
+        async def async_auth_flow(self, request):
+            # The redirect URI must be final before the SDK registers a
+            # client, and the SDK registers before it calls redirect_handler.
+            # So the login is prepared at the 401/403 on the resource request
+            # (the very ``request`` object), before the SDK sees it.
+            flow = super().async_auth_flow(request)
+            login_prepared = False
+            try:
+                outgoing = await flow.__anext__()
+                while True:
+                    response = yield outgoing
+                    if (
+                        outgoing is request
+                        and response.status_code in (401, 403)
+                        and not login_prepared
+                    ):
+                        login_prepared = True
+                        await self._prepare_login()
+                    outgoing = await flow.asend(response)
+            except StopAsyncIteration:
+                return
+            finally:
+                await flow.aclose()
+                self._close_listener()
+
+        async def _prepare_login(self) -> None:
+            """Settle the real redirect URI and start the callback listener."""
+            self._close_listener()
+            uri = self._settle_redirect_uri()
+            self.context.client_metadata.redirect_uris = [AnyUrl(uri)]
+            client = static_client_for(uri)
+            if client is not None:
+                storage.set_static_client(client)
+                self.context.client_info = client
+
+        def _settle_redirect_uri(self) -> str:
+            if redirect_uri is not None and explicit_host is not None and explicit_port is not None:
+                if not manual_callback:
+                    self._listener = _bind_callback_server(explicit_host, explicit_port)
+                return redirect_uri
+            registered = storage.registered_redirect_uri
+            if registered is not None:
+                if manual_callback:
+                    return registered
+                parsed = urlparse(registered)
+                if parsed.port is not None:
+                    try:
+                        self._listener = _bind_callback_server(
+                            parsed.hostname or "127.0.0.1", parsed.port
+                        )
+                        return registered
+                    except OSError:
+                        pass
+                # Another program holds the registered port: register a new
+                # client for a new port (issue #54).
+                storage.clear_grant()
+                self.context.client_info = None
+            if manual_callback:
+                return f"http://127.0.0.1:{_find_free_port()}/callback"
+            self._listener = _bind_callback_server("127.0.0.1", 0)
+            return f"http://127.0.0.1:{self._listener.server_address[1]}/callback"
+
+        def _close_listener(self) -> None:
+            if self._listener is not None:
+                self._listener.server_close()
+                self._listener = None
+
+        async def _await_loopback_callback(self):
+            server = self._listener
+            if server is None:
+                raise RuntimeError("OAuth callback listener was not started")
+            # Run the HTTP server in a thread, wait for the callback
+            thread = threading.Thread(target=server.handle_request, daemon=True)
+            thread.start()
+            try:
+                if not _CallbackHandler.done.wait(timeout=300):
+                    raise TimeoutError("OAuth callback timed out after 5 minutes")
+            finally:
+                self._close_listener()
+            if _CallbackHandler.error:
+                raise RuntimeError(f"OAuth error: {_CallbackHandler.error}")
+            if not _CallbackHandler.auth_code:
+                raise RuntimeError("No authorization code received")
+            return _authorization_code_result(
+                _CallbackHandler.auth_code,
+                _CallbackHandler.state,
+                _CallbackHandler.iss,
+            )
+
+    client_metadata = OAuthClientMetadata(
+        client_name=client_name,
+        redirect_uris=[AnyUrl(build_redirect_uri)],
+        grant_types=["authorization_code", "refresh_token"],
+        response_types=["code"],
+        scope=scope,
+    )
 
     if manual_callback:
         # Nothing on this host can receive the redirect (e.g. a VPS reached
@@ -1532,55 +1593,28 @@ def build_oauth_provider(
         async def callback_handler():
             code, state, iss = await anyio.to_thread.run_sync(_prompt_oauth_callback)
             return _authorization_code_result(code, state, iss)
-    else:
-        # Reset callback handler state
-        _CallbackHandler.auth_code = None
-        _CallbackHandler.state = None
-        _CallbackHandler.iss = None
-        _CallbackHandler.error = None
-        _CallbackHandler.done = threading.Event()
 
-        if callback_host == "::1":
-            import socket as _socket
+        return _RobustOAuthClientProvider(
+            server_url=server_url,
+            client_metadata=client_metadata,
+            storage=storage,
+            redirect_handler=redirect_handler,
+            callback_handler=callback_handler,
+        )
 
-            class _IPv6HTTPServer(HTTPServer):
-                address_family = _socket.AF_INET6
+    async def open_browser(auth_url: str) -> None:
+        print("Opening browser for authorization...", file=sys.stderr)
+        print(f"If browser doesn't open, visit: {auth_url}", file=sys.stderr)
+        webbrowser.open(auth_url)
 
-            server = _IPv6HTTPServer((callback_host, port), _CallbackHandler)
-        else:
-            server = HTTPServer((callback_host, port), _CallbackHandler)
-
-        async def redirect_handler(auth_url: str) -> None:
-            print("Opening browser for authorization...", file=sys.stderr)
-            print(f"If browser doesn't open, visit: {auth_url}", file=sys.stderr)
-            webbrowser.open(auth_url)
-
-        async def callback_handler():
-            # Run the HTTP server in a thread, wait for the callback
-            thread = threading.Thread(target=server.handle_request, daemon=True)
-            thread.start()
-            # Wait with timeout
-            if not _CallbackHandler.done.wait(timeout=300):
-                server.server_close()
-                raise TimeoutError("OAuth callback timed out after 5 minutes")
-            server.server_close()
-            if _CallbackHandler.error:
-                raise RuntimeError(f"OAuth error: {_CallbackHandler.error}")
-            if not _CallbackHandler.auth_code:
-                raise RuntimeError("No authorization code received")
-            return _authorization_code_result(
-                _CallbackHandler.auth_code,
-                _CallbackHandler.state,
-                _CallbackHandler.iss,
-            )
-
-    return _RobustOAuthClientProvider(
+    provider = _RobustOAuthClientProvider(
         server_url=server_url,
         client_metadata=client_metadata,
         storage=storage,
-        redirect_handler=redirect_handler,
-        callback_handler=callback_handler,
+        redirect_handler=open_browser,
     )
+    provider.context.callback_handler = provider._await_loopback_callback
+    return provider
 
 
 # ---------------------------------------------------------------------------
