@@ -7,6 +7,7 @@ local files are never cached.
 
 import json
 import os
+import stat
 import subprocess
 import sys
 import threading
@@ -16,6 +17,7 @@ from pathlib import Path
 
 import pytest
 
+import mcp2cli
 from conftest import PETSTORE_SPEC
 
 
@@ -412,8 +414,49 @@ class TestCacheCorruptionResilience:
 
         with pytest.MonkeyPatch.context() as mp:
             mp.setattr(m.os, "replace", boom)
-            with pytest.raises(type(failure)):
-                m.save_cache("abc", {"replacement": True})
+            if isinstance(failure, OSError):
+                m.save_cache("abc", {"replacement": True})  # best-effort
+            else:
+                with pytest.raises(type(failure)):
+                    m.save_cache("abc", {"replacement": True})
 
         assert m.load_cached("abc", 3600) == {"good": True}
         assert [q.name for q in tmp_path.iterdir()] == ["abc.json"]
+
+
+def test_atomic_write_text_replaces_and_is_private(tmp_path):
+    from mcp2cli.fsutil import atomic_write_text
+
+    target = tmp_path / "x.json"
+    target.write_text("old")
+    atomic_write_text(target, "new")
+    assert target.read_text() == "new"
+    assert [p.name for p in tmp_path.iterdir()] == ["x.json"]
+    if os.name == "posix":
+        assert stat.S_IMODE(target.stat().st_mode) == 0o600
+
+
+def test_atomic_write_text_failure_keeps_old_file(tmp_path, monkeypatch):
+    from mcp2cli import fsutil
+
+    target = tmp_path / "x.json"
+    target.write_text("old")
+    monkeypatch.setattr(
+        fsutil.os, "replace", lambda *a: (_ for _ in ()).throw(OSError("boom"))
+    )
+    with pytest.raises(OSError):
+        fsutil.atomic_write_text(target, "new")
+    assert target.read_text() == "old"
+    assert [p.name for p in tmp_path.iterdir()] == ["x.json"]
+
+
+@pytest.mark.skipif(
+    os.name != "posix" or os.geteuid() == 0, reason="needs POSIX permissions"
+)
+def test_save_cache_on_readonly_dir_does_not_raise(tmp_path, monkeypatch):
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    cache.chmod(0o500)
+    monkeypatch.setattr(mcp2cli, "CACHE_DIR", cache)
+    mcp2cli.save_cache("k", {"a": 1})
+    assert mcp2cli.load_cached("k", 3600) is None

@@ -7,6 +7,7 @@ from unittest import mock
 
 import pytest
 
+import mcp2cli
 from mcp2cli import (
     USAGE_FILE,
     CommandDef,
@@ -237,3 +238,15 @@ class TestListGraphqlCommandsCompact:
         list_graphql_commands(cmds, compact=True)
         out = capsys.readouterr().out.strip()
         assert out == "get-user create-user"
+
+
+@pytest.mark.skipif(
+    os.name != "posix" or os.geteuid() == 0, reason="needs POSIX permissions"
+)
+def test_record_usage_on_readonly_dir_does_not_raise(tmp_path, monkeypatch):
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    cache.chmod(0o500)
+    monkeypatch.setattr(mcp2cli, "CACHE_DIR", cache)
+    monkeypatch.setattr(mcp2cli, "USAGE_FILE", cache / "usage.json")
+    mcp2cli.record_usage("src", "tool")

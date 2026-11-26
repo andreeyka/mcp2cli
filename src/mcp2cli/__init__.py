@@ -22,7 +22,6 @@ import signal
 import socket
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import webbrowser
@@ -30,6 +29,7 @@ from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
+from mcp2cli.fsutil import atomic_write_text
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from datetime import datetime, timezone
@@ -867,54 +867,13 @@ def load_cached(key: str, ttl: int) -> dict | None:
 
 
 def save_cache(key: str, data: dict):
-    """Write a cache entry atomically.
-
-    A plain write_text() is not atomic: an interrupt, a full disk or two
-    concurrent mcp2cli runs can leave a half-written file behind, which is
-    how a cache entry becomes corrupt in the first place. Serialise first,
-    write to a freshly created private temp file in the same directory, then
-    os.replace() it into place -- readers only ever observe the old file or
-    the new one.
-
-    The temp file comes from tempfile.mkstemp(), so every writer gets storage
-    of its own. A pid-derived name does not: two threads of one process share
-    it, and each open() truncates whatever the other has written so far, so
-    the file that gets replaced into place is a splice of both payloads.
-
-    Any failure -- including Ctrl-C -- removes the temp file and leaves the
-    entry already on disk untouched.
-    """
-    CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    path = CACHE_DIR / f"{key}.json"
-    payload = json.dumps(data)
-    fd, tmp = tempfile.mkstemp(
-        dir=str(CACHE_DIR), prefix=f"{path.name}.", suffix=".tmp"
-    )
+    """Write a cache entry atomically. The cache is an optimisation, so any
+    filesystem failure is swallowed and the previous entry stays valid."""
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(payload)
-            fh.flush()
-            os.fsync(fh.fileno())
-        # Windows refuses to replace a file that another process holds open for
-        # reading, so a concurrent reader turns the swap into PermissionError.
-        # Readers only hold the file for one read, so retry briefly; if the
-        # entry stays locked the previous value is still valid, and the cache
-        # is an optimisation, not a correctness requirement.
-        for attempt in range(6):
-            try:
-                os.replace(tmp, path)
-                break
-            except PermissionError:
-                if attempt == 5:
-                    os.unlink(tmp)
-                    return
-                time.sleep(0.01)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(CACHE_DIR / f"{key}.json", json.dumps(data))
+    except OSError:
+        return
 
 
 # ---------------------------------------------------------------------------
@@ -933,9 +892,12 @@ def _load_usage() -> dict:
 
 
 def _save_usage(data: dict) -> None:
-    """Write usage data. Last-write-wins -- no file locking."""
-    CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    USAGE_FILE.write_text(json.dumps(data, indent=2))
+    """Write usage data best-effort. Last-write-wins -- no file locking."""
+    try:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(USAGE_FILE, json.dumps(data, indent=2))
+    except OSError:
+        return
 
 
 def record_usage(source_hash: str, tool_name: str) -> None:
