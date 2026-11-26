@@ -1427,11 +1427,17 @@ class _LockedAuthFlow:
                             state.refreshed = True
                             state.force_refresh = False
                             refresh_response = yield await super()._refresh_token()
-                            if not await self._handle_refresh_response(refresh_response):
-                                if not await self._refresh_failure_is_definitive(
+                            ok = await self._handle_refresh_response(refresh_response)
+                            # Only a user's grant can be lost; client
+                            # credentials fall back to a fresh grant.
+                            if (
+                                not ok
+                                and self.needs_user
+                                and not await self._refresh_failure_is_definitive(
                                     refresh_response
-                                ):
-                                    state.refresh_unavailable = refresh_response.status_code
+                                )
+                            ):
+                                state.refresh_unavailable = refresh_response.status_code
                         if (
                             state.owns_change
                             and self.context.can_refresh_token()

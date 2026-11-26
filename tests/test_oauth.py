@@ -1903,6 +1903,46 @@ class TestClientCredentialsLockedFlow:
         assert server.seen[-1] == ("resource", "Bearer NEW-AT")
         assert list(directory.iterdir()) == []
 
+    def test_failed_refresh_falls_back_to_the_grant(self):
+        """Client credentials have nothing to lose: a refresh that fails
+        temporarily is followed by a fresh grant, not an error."""
+        _seed(
+            AS_URL,
+            client_id="my-id",
+            tokens=_tokens(access_token="OLD-AT", refresh_token="OLD-RT"),
+            expires_at=time.time() - 60,
+        )
+        provider = _build(AS_URL, client_id="my-id", client_secret="my-secret")
+        httpx = _sdk_httpx()
+        grants = []
+
+        def respond(request):
+            if _kind(request) == "token":
+                grant = httpx.QueryParams(request.content.decode()).get("grant_type")
+                grants.append(grant)
+                server.seen.append(("token", grant))
+                if grant == "refresh_token":
+                    return httpx.Response(503, json={}, request=request)
+                payload = {**_NEW_TOKENS, "refresh_token": None}
+                return httpx.Response(200, json=payload, request=request)
+            if _kind(request) == "resource":
+                server.seen.append(("resource", request.headers.get("authorization")))
+                ok = request.headers.get("authorization") == "Bearer NEW-AT"
+                return httpx.Response(
+                    200 if ok else 401,
+                    json={},
+                    headers={} if ok else {"WWW-Authenticate": f'Bearer resource_metadata="{_PRM_URL}"'},
+                    request=request,
+                )
+            return server(request)
+
+        server = _Server()
+        _run_flow(provider, respond)
+
+        assert grants == ["refresh_token", "client_credentials"]
+        assert server.seen[-1] == ("resource", "Bearer NEW-AT")
+        assert not provider.context.storage.store.holds_lock
+
     def test_never_raises_login_required(self):
         provider = _build(AS_URL, client_id="my-id", client_secret="my-secret")
         server = _Server(resource=(401,), token=(200, {**_NEW_TOKENS, "refresh_token": None}))
