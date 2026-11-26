@@ -1223,41 +1223,86 @@ LOCK_WAIT_NONINTERACTIVE = 30.0
 LOCK_WAIT_INTERACTIVE = 330.0  # covers the 300 s wait for the browser callback
 
 
+@dataclass
+class _FlowState:
+    """What one auth flow has done. One provider runs several flows at once
+    (the transport sends requests concurrently), so this is never shared."""
+
+    owns_change: bool = False  # holds the provider's change lock
+    holds_file_lock: bool = False  # acquired the store's lock itself
+    adopted: bool = False  # re-ran once with a record another process wrote
+    refreshed: bool = False  # spent its one refresh
+    force_refresh: bool = False  # refresh although the token looks valid
+    refresh_unavailable: int | None = None  # status of a transient refresh failure
+
+
+class _RefreshNeeded(Exception):
+    """The SDK tried to refresh by itself; refreshes run only under the lock."""
+
+
 class _LockedAuthFlow:
     """Auth flow shared by both OAuth providers: change credentials only under
     the store's cross-process lock, and fail fast when the user must act.
 
     A valid token is sent without taking the lock or writing anything. A
-    refresh or a login takes the lock first, then re-reads the record, so a
-    token another process refreshed meanwhile is adopted instead of burning
-    the rotated refresh token. A 401 on a token that looked valid adopts a
-    newer record, else tries one refresh, else needs a login.
+    flow that must change the record (refresh, login, scope step-up) first
+    takes the provider's change lock, then the store's file lock, and keeps
+    both until it ends; it then re-reads the record, so a token another
+    process or flow refreshed meanwhile is adopted instead of burning the
+    rotated refresh token. The mixin performs every refresh itself; the
+    SDK's own refresh entry point refuses, so no refresh runs unlocked.
+
+    Locks are taken in one order: change lock, file lock, the SDK's
+    ``context.lock``. A flow whose SDK generator holds ``context.lock`` only
+    tries the change lock without waiting; if it is busy, the generator is
+    closed first and the request is sent again once the lock is free.
     """
 
     needs_user: bool  # True: a login needs the user (authorization code)
     context: OAuthContext
-    _force_expired = False  # make the SDK's own refresh branch run
-    _refresh_unavailable: int | None = None  # status of a transient refresh failure
-    _adopted = False  # this flow already re-ran with a record another process wrote
-    _refreshed = False  # this flow already spent its one refresh after a 401
     _listener: HTTPServer | None = None
+    _change_owner: _FlowState | None = None
 
     def __init__(self, *args, interactive: bool, login_hint: str, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self.interactive = interactive
         self.login_hint = login_hint
+        self._change_lock = anyio.Lock()
 
     async def _initialize(self) -> None:
         await super()._initialize()
-        # The SDK reads a falsy expiry as "never expires", so a forced expiry
-        # is a moment in the past, not 0.
-        self.context.token_expiry_time = (
-            1.0 if self._force_expired else self.context.storage.expires_at
-        )
+        self.context.token_expiry_time = self.context.storage.expires_at
 
-    async def _handle_refresh_response(self, response) -> bool:
-        self._force_expired = False
-        return await super()._handle_refresh_response(response)
+    async def _refresh_token(self):
+        raise _RefreshNeeded
+
+    @staticmethod
+    async def _refresh_failure_is_definitive(response) -> bool:
+        """Return True only when a failed refresh means the stored client
+        or grant is genuinely dead and must be discarded to recover.
+
+        Distinguishes a definitive ``invalid_client`` / ``invalid_grant``
+        rejection (RFC 6749 §5.2) from a transient transport/server error.
+        Returns False — i.e. "keep the stored state" — for a 5xx, a
+        malformed body, or any other failure a later retry might survive
+        (issue #59).
+        """
+        status = getattr(response, "status_code", None)
+        # Per RFC 6749 §5.2 a 401 from the token endpoint means client
+        # authentication failed (invalid_client) even when the body
+        # carries no machine-readable error code — definitive.
+        if status == 401:
+            return True
+        # Anything that isn't an OAuth 400/401 error response (notably a
+        # 5xx) is transient: keep the record so the next run can retry.
+        if status != 400:
+            return False
+        try:
+            error = json.loads(await response.aread()).get("error")
+        except Exception:
+            # Unparseable body on a 400 — be conservative and preserve.
+            return False
+        return error in ("invalid_client", "invalid_grant", "unauthorized_client")
 
     def _login_required(self) -> AuthError:
         from mcp2cli.auth_store import AuthError, AuthFailure
@@ -1267,74 +1312,142 @@ class _LockedAuthFlow:
             f"login required for {self.context.server_url}. Run: {self.login_hint}",
         )
 
-    async def _lock_for_change(self) -> None:
+    async def _begin_change(self, state: _FlowState, *, wait: bool) -> bool:
+        """Take the change lock, then the store's lock, for this flow.
+
+        Returns False only when ``wait`` is False and another flow holds
+        the change lock. Both locks are kept until ``_end_change``.
+        """
         from mcp2cli.auth_store import AuthError, AuthFailure
 
+        if state.owns_change:
+            return True
+        if wait:
+            await self._change_lock.acquire()
+        else:
+            try:
+                self._change_lock.acquire_nowait()
+            except anyio.WouldBlock:
+                return False
+        state.owns_change = True
+        self._change_owner = state
         storage = self.context.storage
         store = storage.store
-        if store.holds_lock or storage.memory_only:
-            return
+        if storage.memory_only:
+            return True
         if not store.is_writable():
             if not self.needs_user:
                 storage.memory_only = True
-                return
+                return True
             raise AuthError(
                 AuthFailure.STORE_NOT_WRITABLE,
                 f"cannot write OAuth credentials to {store.directory}; allow writes "
                 "to it or set MCP2CLI_AUTH_DIR. Stored credentials were left untouched.",
             )
-        wait = LOCK_WAIT_INTERACTIVE if self.interactive else LOCK_WAIT_NONINTERACTIVE
-        await anyio.to_thread.run_sync(store.acquire, wait)
+        if not store.holds_lock:
+            timeout = LOCK_WAIT_INTERACTIVE if self.interactive else LOCK_WAIT_NONINTERACTIVE
+            await anyio.to_thread.run_sync(store.acquire, timeout)
+            state.holds_file_lock = True
+        return True
 
-    async def _after_resource_401(self, sent: OAuthToken | None) -> bool:
-        """Decide what a 401 on the resource request means.
+    def _end_change(self, state: _FlowState) -> None:
+        if not state.owns_change:
+            return
+        # Only the owner logs in, so only the owner's listener is open.
+        self._close_listener()
+        if state.holds_file_lock:
+            self.context.storage.store.release()
+            state.holds_file_lock = False
+        state.owns_change = False
+        self._change_owner = None
+        self._change_lock.release()
 
-        Returns True to re-run the flow with the record as it now is on disk.
+    async def _settle_challenge(
+        self, state: _FlowState, sent: OAuthToken | None, step_up: bool
+    ) -> bool:
+        """Decide what a 401 (or a 403 scope step-up) on the resource means.
+
+        The caller owns the change. Returns True to hand the response to the
+        SDK (login, step-up, client-credentials grant), False to re-run the
+        flow with the record as it now is on disk.
         """
         from mcp2cli.auth_store import AuthError, AuthFailure
 
         storage = self.context.storage
-        await self._lock_for_change()
         storage.reload()
         on_disk = await storage.get_tokens()
-        if self._refresh_unavailable is not None:
+        if step_up:
+            if self.needs_user and self.interactive:
+                await self._prepare_login()
+            return True
+        if state.refresh_unavailable is not None:
             # Our own refresh failed temporarily under the lock: the record
             # is still good, and neither a retry now nor a login would help.
             raise AuthError(
                 AuthFailure.REFRESH_UNAVAILABLE,
                 f"token refresh for {self.context.server_url} failed temporarily "
-                f"(HTTP {self._refresh_unavailable}); stored credentials were "
+                f"(HTTP {state.refresh_unavailable}); stored credentials were "
                 "kept, retry later",
             )
-        if not self._adopted and on_disk is not None and on_disk != sent:
-            self._adopted = True  # someone else already fixed it
-            return True
-        if not self._refreshed and on_disk is not None and on_disk.refresh_token:
-            self._refreshed = self._force_expired = True  # one refresh attempt
-            return True
+        if not state.adopted and on_disk is not None and on_disk != sent:
+            state.adopted = True  # someone else already fixed it
+            return False
+        if not state.refreshed and on_disk is not None and on_disk.refresh_token:
+            state.force_refresh = True  # one refresh attempt
+            return False
         if self.needs_user and not self.interactive:
             raise self._login_required()
         if self.needs_user:
             await self._prepare_login()
-        return False
+        return True
 
     async def async_auth_flow(self, request):
         from mcp.client.auth.utils import extract_field_from_www_auth
 
         storage = self.context.storage
-        self._force_expired = False
-        self._refresh_unavailable = None
-        self._adopted = self._refreshed = False
+        state = _FlowState()
         try:
             while True:
-                storage.reload()
-                await self._initialize()
-                if not self.context.is_token_valid() and self.context.can_refresh_token():
-                    await self._lock_for_change()
-                    storage.reload()  # another process may have refreshed
-                    await self._initialize()
-                restart = False
-                answered = False
+                must_wait = needs_lock = False
+                async with self.context.lock:
+                    if self._change_owner not in (None, state):
+                        # Another flow is changing the record: wait for it.
+                        must_wait = True
+                    else:
+                        storage.reload()
+                        await self._initialize()
+                        wants_refresh = (
+                            self.context.can_refresh_token()
+                            and not state.refreshed
+                            and (state.force_refresh or not self.context.is_token_valid())
+                        )
+                        if wants_refresh and not state.owns_change:
+                            needs_lock = True
+                        elif wants_refresh:
+                            state.refreshed = True
+                            state.force_refresh = False
+                            refresh_response = yield await super()._refresh_token()
+                            if not await self._handle_refresh_response(refresh_response):
+                                if not await self._refresh_failure_is_definitive(
+                                    refresh_response
+                                ):
+                                    state.refresh_unavailable = refresh_response.status_code
+                        if (
+                            state.owns_change
+                            and self.context.can_refresh_token()
+                            and not self.context.is_token_valid()
+                        ):
+                            # This flow has spent its refresh; the SDK sends
+                            # what there is instead of refreshing again.
+                            self.context.token_expiry_time = None
+                if must_wait:
+                    async with self._change_lock:
+                        pass
+                    continue
+                if needs_lock:
+                    await self._begin_change(state, wait=True)
+                    continue  # re-read: another process or flow may have refreshed
+                restart = answered = False
                 gen = super().async_auth_flow(request)
                 try:
                     outgoing = await gen.__anext__()
@@ -1345,27 +1458,30 @@ class _LockedAuthFlow:
                         # SDK's retry after a login is the caller's result.
                         if outgoing is request and not answered:
                             answered = True
-                            if response.status_code == 401:
-                                restart = await self._after_resource_401(sent)
-                            elif (
+                            step_up = (
                                 response.status_code == 403
                                 and extract_field_from_www_auth(response, "error")
                                 == "insufficient_scope"
-                            ):
-                                await self._lock_for_change()
-                                if self.needs_user and self.interactive:
-                                    await self._prepare_login()
+                            )
+                            if response.status_code == 401 or step_up:
+                                restart = not (
+                                    await self._begin_change(state, wait=False)
+                                    and await self._settle_challenge(state, sent, step_up)
+                                )
                         if restart:
                             break
                         outgoing = await gen.asend(response)
+                except _RefreshNeeded:
+                    restart = True  # the token expired after the check above
                 except StopAsyncIteration:
                     return
                 finally:
                     await gen.aclose()
                 request.headers.pop("Authorization", None)
+                # Wait outside the SDK's context.lock (no-op when owned).
+                await self._begin_change(state, wait=True)
         finally:
-            storage.store.release()
-            self._close_listener()
+            self._end_change(state)
 
     def _close_listener(self) -> None:
         if self._listener is not None:
@@ -1580,34 +1696,6 @@ def build_oauth_provider(
 
         needs_user = True
 
-        @staticmethod
-        async def _refresh_failure_is_definitive(response) -> bool:
-            """Return True only when a failed refresh means the stored client
-            or grant is genuinely dead and must be discarded to recover.
-
-            Distinguishes a definitive ``invalid_client`` / ``invalid_grant``
-            rejection (RFC 6749 §5.2) from a transient transport/server error.
-            Returns False — i.e. "keep the stored state" — for a 5xx, a
-            malformed body, or any other failure a later retry might survive
-            (issue #59).
-            """
-            status = getattr(response, "status_code", None)
-            # Per RFC 6749 §5.2 a 401 from the token endpoint means client
-            # authentication failed (invalid_client) even when the body
-            # carries no machine-readable error code — definitive.
-            if status == 401:
-                return True
-            # Anything that isn't an OAuth 400/401 error response (notably a
-            # 5xx) is transient: keep the record so the next run can retry.
-            if status != 400:
-                return False
-            try:
-                error = json.loads(await response.aread()).get("error")
-            except Exception:
-                # Unparseable body on a 400 — be conservative and preserve.
-                return False
-            return error in ("invalid_client", "invalid_grant", "unauthorized_client")
-
         async def _handle_refresh_response(self, response) -> bool:
             # Issue #58: RFC 6749 §5.1 permits a refresh response to omit
             # refresh_token, in which case the previously issued one stays
@@ -1633,8 +1721,6 @@ def build_oauth_provider(
                 if await self._refresh_failure_is_definitive(response):
                     self.context.client_info = None
                     storage.clear_grant()
-                else:
-                    self._refresh_unavailable = response.status_code
                 return ok
             # Carry the prior refresh token forward when the server did not
             # issue a new one, then re-persist so it survives a restart.

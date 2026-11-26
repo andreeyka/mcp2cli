@@ -492,7 +492,7 @@ test = [
 
 [package.metadata]
 requires-dist = [
-    { name = "filelock" },
+    { name = "filelock", specifier = ">=3.12.0" },
     { name = "httpx" },
     { name = "mcp", specifier = ">=1.26,<3" },
     { name = "pydantic" },

@@ -1440,13 +1440,17 @@ class _Server:
 
 async def drive(provider, request, responder) -> list:
     """Drive ``provider.async_auth_flow(request)``; return what it yielded."""
+    import anyio
+
     yielded = []
     flow = provider.async_auth_flow(request)
     try:
         outgoing = await flow.__anext__()
         while True:
             yielded.append(outgoing)
-            outgoing = await flow.asend(responder(outgoing))
+            response = responder(outgoing)
+            await anyio.sleep(0)  # a real round trip lets other flows run
+            outgoing = await flow.asend(response)
     except StopAsyncIteration:
         return yielded
 
@@ -1793,6 +1797,94 @@ class TestLockedAuthFlow:
         assert e.value.failure is AuthFailure.LOGIN_REQUIRED
         assert opened == []
         assert not provider.context.storage.store.holds_lock
+
+
+class TestConcurrentFlowsOnOneProvider:
+    """The transport runs several auth flows on one provider at once."""
+
+    def test_two_flows_on_expired_token_refresh_once(self):
+        import anyio
+
+        httpx = _sdk_httpx()
+        _seed_as(expires_in=-60)
+        provider = _build(AS_URL)
+        store = provider.context.storage.store
+        held_at_token = []
+
+        def respond(request):
+            if _kind(request) == "token":
+                held_at_token.append(store.holds_lock)
+            return server(request)
+
+        server = _Server()
+
+        async def _both():
+            async with anyio.create_task_group() as tg:
+                for _ in range(2):
+                    tg.start_soon(drive, provider, httpx.Request("GET", AS_URL), respond)
+
+        anyio.run(_both)
+
+        assert server.kinds.count("token") == 1
+        assert held_at_token == [True]
+        resources = [auth for kind, auth in server.seen if kind == "resource"]
+        assert resources == ["Bearer NEW-AT", "Bearer NEW-AT"]
+        assert not store.holds_lock
+        other = _store(AS_URL)
+        other.acquire(0.5)
+        other.release()
+
+    def test_sdk_never_refreshes_without_the_lock(self):
+        """A token that expires between the flow's check and the SDK's own
+        check must not be refreshed by the SDK outside the lock."""
+        _seed_as(expires_in=-60)
+        provider = _build(AS_URL)
+        store = provider.context.storage.store
+        real_is_valid = provider.context.is_token_valid
+        calls = []
+
+        def valid_at_first_check():
+            calls.append(True)
+            return len(calls) == 1 or real_is_valid()
+
+        provider.context.is_token_valid = valid_at_first_check
+        held_at_token = []
+
+        def respond(request):
+            if _kind(request) == "token":
+                held_at_token.append(store.holds_lock)
+            return server(request)
+
+        server = _Server()
+        _run_flow(provider, respond)
+
+        assert held_at_token == [True]
+        assert server.seen == [("token", None), ("resource", "Bearer NEW-AT")]
+        assert not store.holds_lock
+
+    def test_flow_that_changes_nothing_leaves_the_login_listener_open(self):
+        """Another flow on the provider may be mid-login with the listener
+        bound; a flow that only sent a valid token must not close it."""
+        _seed_as()
+        provider = _build(AS_URL)
+        closed = []
+
+        class _Listener:
+            def server_close(self):
+                closed.append(True)
+
+        provider._listener = _Listener()
+        _run_flow(provider, _Server())
+
+        assert closed == []
+        assert provider._listener is not None
+
+    def test_sdk_refresh_entry_point_refuses(self):
+        import anyio
+
+        provider = _build(AS_URL)
+        with pytest.raises(mcp2cli._RefreshNeeded):
+            anyio.run(provider._refresh_token)
 
 
 class TestClientCredentialsLockedFlow:
