@@ -1127,6 +1127,17 @@ def _find_free_port() -> int:
         return s.getsockname()[1]
 
 
+class _CallbackServer(HTTPServer):
+    # On Windows SO_REUSEADDR lets a second socket bind a port that is already
+    # listening, which would hide a busy registered port; POSIX needs it to
+    # rebind through TIME_WAIT after a recent login.
+    allow_reuse_address = not IS_WINDOWS
+
+
+class _CallbackServerIPv6(_CallbackServer):
+    address_family = socket.AF_INET6
+
+
 def _bind_callback_server(host: str, port: int) -> HTTPServer:
     """Bind the loopback listener for the OAuth redirect; port 0 picks one.
 
@@ -1137,13 +1148,8 @@ def _bind_callback_server(host: str, port: int) -> HTTPServer:
     _CallbackHandler.iss = None
     _CallbackHandler.error = None
     _CallbackHandler.done = threading.Event()
-    if host == "::1":
-
-        class _IPv6HTTPServer(HTTPServer):
-            address_family = socket.AF_INET6
-
-        return _IPv6HTTPServer((host, port), _CallbackHandler)
-    return HTTPServer((host, port), _CallbackHandler)
+    server_class = _CallbackServerIPv6 if host == "::1" else _CallbackServer
+    return server_class((host, port), _CallbackHandler)
 
 
 def _parse_oauth_callback_input(text: str) -> tuple[str, str, str | None]:

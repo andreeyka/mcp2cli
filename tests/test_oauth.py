@@ -285,7 +285,7 @@ class TestBuildHasNoSideEffects:
         )
         monkeypatch.setattr(
             mcp2cli,
-            "HTTPServer",
+            "_CallbackServer",
             lambda *a, **k: (_ for _ in ()).throw(AssertionError("bind")),
         )
         mcp2cli.build_oauth_provider(URL, client_id="AgentGateway")
@@ -306,6 +306,13 @@ class TestBuildHasNoSideEffects:
 
         assert store.load().client is not None
         assert _redirect_uris(first) == _redirect_uris(second) == [REGISTERED_URI]
+
+
+class TestCallbackServerClass:
+    def test_reuses_address_only_off_windows(self):
+        expected = sys.platform != "win32"
+        assert mcp2cli._CallbackServer.allow_reuse_address is expected
+        assert mcp2cli._CallbackServerIPv6.allow_reuse_address is expected
 
 
 class TestPrepareLogin:
@@ -386,7 +393,7 @@ class TestPrepareLogin:
             provider._close_listener()
 
     def test_manual_callback_binds_nothing(self, monkeypatch):
-        monkeypatch.setattr(mcp2cli, "HTTPServer", _no_http_server)
+        monkeypatch.setattr(mcp2cli, "_CallbackServer", _no_http_server)
         monkeypatch.setattr(mcp2cli, "_find_free_port", lambda: 45678)
 
         provider = self._prepare(
@@ -396,7 +403,7 @@ class TestPrepareLogin:
         assert provider._listener is None
 
     def test_manual_callback_keeps_registered_uri(self, monkeypatch):
-        monkeypatch.setattr(mcp2cli, "HTTPServer", _no_http_server)
+        monkeypatch.setattr(mcp2cli, "_CallbackServer", _no_http_server)
         _seed(client_id="dcr-id", client=_registered_client())
 
         provider = self._prepare(
@@ -1113,7 +1120,7 @@ class TestManualCallbackProvider:
     def test_manual_callback_binds_no_local_server(self, monkeypatch):
         import anyio
 
-        monkeypatch.setattr(mcp2cli, "HTTPServer", _no_http_server)
+        monkeypatch.setattr(mcp2cli, "_CallbackServer", _no_http_server)
         from mcp.client.auth.oauth2 import OAuthClientProvider
 
         provider = mcp2cli.build_oauth_provider(URL, manual_callback=True)
@@ -1123,7 +1130,7 @@ class TestManualCallbackProvider:
     def test_default_flow_binds_a_server_only_when_login_starts(self, monkeypatch):
         import anyio
 
-        original = mcp2cli.HTTPServer
+        original = mcp2cli._CallbackServer
         servers = []
 
         def _spy(addr, handler):
@@ -1131,7 +1138,7 @@ class TestManualCallbackProvider:
             servers.append(server)
             return server
 
-        monkeypatch.setattr(mcp2cli, "HTTPServer", _spy)
+        monkeypatch.setattr(mcp2cli, "_CallbackServer", _spy)
         try:
             provider = mcp2cli.build_oauth_provider(URL)
             assert servers == []
