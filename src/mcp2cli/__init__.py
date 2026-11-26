@@ -30,7 +30,7 @@ from dataclasses import dataclass, field
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
 from mcp2cli.fsutil import atomic_write_text
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NoReturn
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from datetime import datetime, timezone
@@ -3361,7 +3361,7 @@ def _run_baked(name: str, argv: list[str]) -> None:
         prog=name,
         description=cfg.get("description"),
     )
-    _main_impl(synthetic_argv, bake_config=bake_config)
+    _main_impl(synthetic_argv, bake_config=bake_config, bake_name=name)
 
 
 # ---------------------------------------------------------------------------
@@ -3871,6 +3871,11 @@ def _run_mcp_clean(fn, source: str):
         leaves = _exc_leaves(exc)
         if len(leaves) == 1 and isinstance(leaves[0], (SystemExit, KeyboardInterrupt)):
             raise leaves[0]
+        from mcp2cli.auth_store import AuthError
+
+        for leaf in leaves:
+            if isinstance(leaf, AuthError):
+                _exit_auth_error(leaf)
         if os.environ.get("MCP2CLI_DEBUG"):
             raise
         message = _exc_message(exc)
@@ -5645,6 +5650,23 @@ def _build_main_parser() -> argparse.ArgumentParser:
              "the redirect URL back from stdin. For hosts with no reachable browser, "
              "e.g. a VPS over SSH.",
     )
+    auth_action = pre.add_mutually_exclusive_group()
+    auth_action.add_argument(
+        "--auth-login",
+        action="store_true",
+        help="Log in with --oauth now (browser or manual callback), then exit",
+    )
+    auth_action.add_argument(
+        "--auth-status",
+        action="store_true",
+        help="Print valid, refreshable or absent for the stored OAuth login "
+             "(exit 3 when absent); makes no network call",
+    )
+    auth_action.add_argument(
+        "--auth-logout",
+        action="store_true",
+        help="Delete the stored OAuth login for the server, then exit",
+    )
     # Resource flags
     pre.add_argument(
         "--list-resources", action="store_true", help="List available resources"
@@ -5715,7 +5737,68 @@ def _validate_source_modes(pre_args, pre, remaining) -> None:
         sys.exit(1)
 
 
-def _setup_oauth(pre_args):
+def _oauth_server_url(pre_args) -> str | None:
+    """The URL OAuth discovery and the credential record are keyed on."""
+    server_url = pre_args.mcp or pre_args.graphql
+    if not server_url and pre_args.spec:
+        if pre_args.spec.startswith("http"):
+            server_url = pre_args.spec
+        else:
+            server_url = pre_args.base_url
+    return server_url
+
+
+def _is_interactive(pre_args) -> bool:
+    """Whether a login may open a browser or prompt on this invocation."""
+    return bool(
+        pre_args.auth_login
+        or pre_args.oauth_manual_callback
+        or (sys.stdin.isatty() and sys.stderr.isatty())
+    )
+
+
+def _login_hint(pre_args, bake_name: str | None) -> str:
+    """The command the user runs to log in again, as typed for this invocation."""
+    wrapper = os.environ.get("MCP2CLI_COMMAND")
+    if wrapper:
+        return f"{wrapper} --auth-login"
+    if bake_name is not None:
+        return f"mcp2cli @{bake_name} --auth-login"
+    argv = ["mcp2cli"]
+    if pre_args.mcp:
+        argv += ["--mcp", pre_args.mcp]
+    elif pre_args.graphql:
+        argv += ["--graphql", pre_args.graphql]
+    elif pre_args.spec:
+        argv += ["--spec", pre_args.spec]
+        if pre_args.base_url:
+            argv += ["--base-url", pre_args.base_url]
+    argv.append("--oauth")
+    if pre_args.oauth_client_id:
+        argv += ["--oauth-client-id", pre_args.oauth_client_id]
+    secret = pre_args.oauth_client_secret
+    if secret:
+        if not secret.startswith(("env:", "file:")):
+            secret = "<client-secret>"
+        argv += ["--oauth-client-secret", secret]
+    if pre_args.oauth_scope:
+        argv += ["--oauth-scope", pre_args.oauth_scope]
+    if pre_args.oauth_redirect_uri:
+        argv += ["--oauth-redirect-uri", pre_args.oauth_redirect_uri]
+    if pre_args.oauth_flow != "auto":
+        argv += ["--oauth-flow", pre_args.oauth_flow]
+    if pre_args.oauth_manual_callback:
+        argv.append("--oauth-manual-callback")
+    argv.append("--auth-login")
+    return shlex.join(argv)
+
+
+def _exit_auth_error(err: AuthError) -> NoReturn:
+    print(f"Error: {err.message}", file=sys.stderr)
+    sys.exit(err.failure.exit_code)
+
+
+def _setup_oauth(pre_args, bake_name: str | None = None):
     """Build OAuth provider if --oauth flags are present.
 
     Returns oauth_provider or None.  Exits on invalid flag combinations.
@@ -5737,13 +5820,7 @@ def _setup_oauth(pre_args):
             "Error: OAuth is not supported with --mcp-stdio", file=sys.stderr
         )
         sys.exit(1)
-    # Determine OAuth server URL for discovery
-    server_url = pre_args.mcp or pre_args.graphql
-    if not server_url and pre_args.spec:
-        if pre_args.spec.startswith("http"):
-            server_url = pre_args.spec
-        else:
-            server_url = pre_args.base_url
+    server_url = _oauth_server_url(pre_args)
     if not server_url:
         print(
             "Error: OAuth requires an HTTP URL (use --base-url with local spec files)",
@@ -5775,9 +5852,70 @@ def _setup_oauth(pre_args):
         redirect_uri=pre_args.oauth_redirect_uri,
         flow=flow,
         manual_callback=getattr(pre_args, "oauth_manual_callback", False),
-        interactive=True,
-        login_hint="",
+        interactive=_is_interactive(pre_args),
+        login_hint=_login_hint(pre_args, bake_name),
     )
+
+
+async def auth_probe(provider, url: str) -> None:
+    """Send one request through *provider*, so a login happens if one is due.
+
+    Any answer but 401 means the credentials were accepted.
+    """
+    from mcp.shared._httpx_utils import create_mcp_http_client
+
+    from mcp2cli.auth_store import AuthError, AuthFailure
+
+    async with create_mcp_http_client(auth=provider) as client:
+        async with client.stream("GET", url) as response:
+            status = response.status_code
+    if status == 401:
+        raise AuthError(
+            AuthFailure.LOGIN_REQUIRED,
+            f"{url} still answered 401 after login; check the server and the "
+            "--oauth-* options",
+        )
+
+
+def _handle_auth_flags(pre_args, provider) -> None:
+    """Run --auth-login/--auth-status/--auth-logout and exit; no-op without them."""
+    if not (pre_args.auth_login or pre_args.auth_status or pre_args.auth_logout):
+        return
+    if provider is None:
+        print("Error: --auth-* flags require --oauth", file=sys.stderr)
+        sys.exit(1)
+    from mcp2cli.auth_store import AuthError, AuthFailure, AuthStore, TokenState
+
+    url = _oauth_server_url(pre_args)
+    store = AuthStore(url)
+    if pre_args.auth_logout:
+        store.delete()
+        print(f"logged out: {url}", file=sys.stderr)
+    elif pre_args.auth_status:
+        record = store.load()
+        client_id = (
+            resolve_secret(pre_args.oauth_client_id)
+            if pre_args.oauth_client_id
+            else record.client.client_id if record and record.client else None
+        )
+        state = (
+            record.token_state(client_id, time.time())
+            if record
+            else TokenState.ABSENT
+        )
+        print(state.value)
+        if state is TokenState.ABSENT:
+            sys.exit(AuthFailure.LOGIN_REQUIRED.exit_code)
+    else:
+        try:
+            anyio.run(auth_probe, provider, url)
+        except BaseException as exc:
+            for leaf in _exc_leaves(exc):
+                if isinstance(leaf, AuthError):
+                    _exit_auth_error(leaf)
+            raise
+        print(f"logged in: {url}", file=sys.stderr)
+    sys.exit(0)
 
 
 def _handle_session_operations(
@@ -6100,7 +6238,11 @@ def _handle_openapi_mode(
     record_usage(src_hash, cmd.tool_name or cmd.graphql_field_name or cmd.name)
 
 
-def _main_impl(argv: list[str], bake_config: BakeConfig | None = None):
+def _main_impl(
+    argv: list[str],
+    bake_config: BakeConfig | None = None,
+    bake_name: str | None = None,
+):
     pre = _build_main_parser()
 
     # Split argv at the subcommand boundary so that tool parameters whose
@@ -6137,7 +6279,8 @@ def _main_impl(argv: list[str], bake_config: BakeConfig | None = None):
             file=sys.stderr,
         )
         sys.exit(1)
-    oauth_provider = _setup_oauth(pre_args)
+    oauth_provider = _setup_oauth(pre_args, bake_name)
+    _handle_auth_flags(pre_args, oauth_provider)
 
     if _handle_session_operations(
         pre_args, auth_headers, env_vars, remaining, search_pattern

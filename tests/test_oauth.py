@@ -2013,3 +2013,269 @@ def test_valid_token_in_sandbox_without_writes_or_listen(tmp_path):
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "Bearer AT"
     assert not store.lock_path.exists()
+
+
+# ---------------------------------------------------------------------------
+# Login hint, --auth-* flags, exit codes
+# ---------------------------------------------------------------------------
+
+
+def _pre(*argv):
+    pre = mcp2cli._build_main_parser()
+    return pre.parse_known_args(list(argv))[0]
+
+
+class TestLoginHint:
+    def test_wrapper_command_wins(self, monkeypatch):
+        monkeypatch.setenv("MCP2CLI_COMMAND", "mcp-jira")
+        args = _pre("--mcp", "https://h/mcp", "--oauth")
+        assert mcp2cli._login_hint(args, "petstore") == "mcp-jira --auth-login"
+
+    def test_baked_name(self, monkeypatch):
+        monkeypatch.delenv("MCP2CLI_COMMAND", raising=False)
+        args = _pre("--mcp", "https://h/mcp", "--oauth")
+        assert mcp2cli._login_hint(args, "petstore") == "mcp2cli @petstore --auth-login"
+
+    def test_empty_wrapper_command_is_ignored(self, monkeypatch):
+        monkeypatch.setenv("MCP2CLI_COMMAND", "")
+        args = _pre("--mcp", "https://h/mcp", "--oauth")
+        assert mcp2cli._login_hint(args, "petstore") == "mcp2cli @petstore --auth-login"
+
+    def test_raw_flags(self, monkeypatch):
+        monkeypatch.delenv("MCP2CLI_COMMAND", raising=False)
+        args = _pre(
+            "--mcp", "https://h/mcp", "--oauth", "--oauth-client-id", "AgentGateway"
+        )
+        assert mcp2cli._login_hint(args, None) == (
+            "mcp2cli --mcp https://h/mcp --oauth --oauth-client-id AgentGateway "
+            "--auth-login"
+        )
+
+    def test_literal_secret_is_masked(self, monkeypatch):
+        monkeypatch.delenv("MCP2CLI_COMMAND", raising=False)
+        args = _pre(
+            "--mcp", "https://h/mcp", "--oauth-client-id", "id",
+            "--oauth-client-secret", "hunter2",
+        )
+        hint = mcp2cli._login_hint(args, None)
+        assert "--oauth-client-secret '<client-secret>'" in hint
+        assert "hunter2" not in hint
+
+    def test_secret_reference_is_kept(self, monkeypatch):
+        monkeypatch.delenv("MCP2CLI_COMMAND", raising=False)
+        args = _pre(
+            "--mcp", "https://h/mcp", "--oauth-client-id", "id",
+            "--oauth-client-secret", "env:SECRET",
+        )
+        assert "--oauth-client-secret env:SECRET" in mcp2cli._login_hint(args, None)
+
+    def test_other_oauth_flags_as_typed(self, monkeypatch):
+        monkeypatch.delenv("MCP2CLI_COMMAND", raising=False)
+        args = _pre(
+            "--graphql", "https://h/graphql", "--oauth", "--oauth-scope", "read write",
+            "--oauth-redirect-uri", "http://localhost:3334/cb",
+            "--oauth-flow", "authorization_code", "--oauth-manual-callback",
+        )
+        assert mcp2cli._login_hint(args, None) == (
+            "mcp2cli --graphql https://h/graphql --oauth --oauth-scope 'read write' "
+            "--oauth-redirect-uri http://localhost:3334/cb "
+            "--oauth-flow authorization_code --oauth-manual-callback --auth-login"
+        )
+
+    def test_spec_with_base_url(self, monkeypatch):
+        monkeypatch.delenv("MCP2CLI_COMMAND", raising=False)
+        args = _pre("--spec", "./spec.json", "--base-url", "https://api.h", "--oauth")
+        assert mcp2cli._login_hint(args, None) == (
+            "mcp2cli --spec ./spec.json --base-url https://api.h --oauth --auth-login"
+        )
+
+
+class TestIsInteractive:
+    def test_flags_force_interactive(self, monkeypatch):
+        monkeypatch.setattr(sys.stdin, "isatty", lambda: False, raising=False)
+        assert mcp2cli._is_interactive(_pre("--auth-login")) is True
+        assert mcp2cli._is_interactive(_pre("--oauth-manual-callback")) is True
+        assert mcp2cli._is_interactive(_pre("--oauth")) is False
+
+    def test_needs_both_streams_to_be_ttys(self, monkeypatch):
+        args = _pre("--oauth")
+        monkeypatch.setattr(sys.stdin, "isatty", lambda: True, raising=False)
+        monkeypatch.setattr(sys.stderr, "isatty", lambda: True, raising=False)
+        assert mcp2cli._is_interactive(args) is True
+        monkeypatch.setattr(sys.stderr, "isatty", lambda: False, raising=False)
+        assert mcp2cli._is_interactive(args) is False
+
+
+def _cli(monkeypatch, *argv):
+    monkeypatch.setattr(sys, "argv", ["mcp2cli", *argv])
+    with pytest.raises(SystemExit) as e:
+        mcp2cli.main()
+    return e.value.code
+
+
+def _no_network(monkeypatch):
+    def boom(*args, **kwargs):
+        raise AssertionError("network used")
+
+    from mcp.shared import _httpx_utils
+
+    monkeypatch.setattr(_httpx_utils, "create_mcp_http_client", boom)
+    httpx = _sdk_httpx()
+    monkeypatch.setattr(httpx.Client, "send", boom)
+    monkeypatch.setattr(httpx.AsyncClient, "send", boom)
+
+
+class TestAuthFlags:
+    def test_status_absent_exits_3_and_prints_absent(self, monkeypatch, capsys):
+        _no_network(monkeypatch)
+        code = _cli(monkeypatch, "--mcp", URL, "--oauth", "--auth-status")
+        assert code == 3
+        assert capsys.readouterr().out == "absent\n"
+
+    def test_status_valid_exits_0(self, monkeypatch, capsys):
+        _seed(client_id="AgentGateway", tokens=_tokens(), expires_at=time.time() + 600)
+        _no_network(monkeypatch)
+        code = _cli(
+            monkeypatch, "--mcp", URL, "--oauth-client-id", "AgentGateway",
+            "--auth-status",
+        )
+        assert code == 0
+        assert capsys.readouterr().out == "valid\n"
+
+    def test_status_refreshable_exits_0(self, monkeypatch, capsys):
+        _seed(client_id="AgentGateway", tokens=_tokens(), expires_at=time.time() - 60)
+        _no_network(monkeypatch)
+        code = _cli(
+            monkeypatch, "--mcp", URL, "--oauth-client-id", "AgentGateway",
+            "--auth-status",
+        )
+        assert code == 0
+        assert capsys.readouterr().out == "refreshable\n"
+
+    def test_status_uses_registered_client_without_client_id_flag(
+        self, monkeypatch, capsys
+    ):
+        _seed(
+            client_id="dcr-id", client=_registered_client(),
+            tokens=_tokens(), expires_at=time.time() + 600,
+        )
+        _no_network(monkeypatch)
+        assert _cli(monkeypatch, "--mcp", URL, "--oauth", "--auth-status") == 0
+        assert capsys.readouterr().out == "valid\n"
+
+    def test_status_for_another_client_is_absent(self, monkeypatch, capsys):
+        _seed(client_id="dcr-id", tokens=_tokens(), expires_at=time.time() + 600)
+        _no_network(monkeypatch)
+        code = _cli(
+            monkeypatch, "--mcp", URL, "--oauth-client-id", "other", "--auth-status"
+        )
+        assert code == 3
+        assert capsys.readouterr().out == "absent\n"
+
+    def test_logout_deletes_record_and_is_idempotent(self, monkeypatch, capsys):
+        store = _seed(client_id="x", tokens=_tokens())
+        for _ in range(2):
+            assert _cli(monkeypatch, "--mcp", URL, "--oauth", "--auth-logout") == 0
+            assert capsys.readouterr().err == f"logged out: {URL}\n"
+            assert not store.record_path.exists()
+
+    @pytest.mark.parametrize("flag", ["--auth-login", "--auth-status", "--auth-logout"])
+    def test_flags_require_oauth(self, monkeypatch, capsys, flag):
+        assert _cli(monkeypatch, "--mcp", URL, flag) == 1
+        assert "Error: --auth-* flags require --oauth" in capsys.readouterr().err
+
+    def test_flags_are_mutually_exclusive(self, monkeypatch, capsys):
+        code = _cli(
+            monkeypatch, "--mcp", URL, "--oauth", "--auth-login", "--auth-status"
+        )
+        assert code == 2
+
+    def test_login_forces_interactive_without_tty(self, monkeypatch, capsys):
+        seen = {}
+        real = mcp2cli.build_oauth_provider
+
+        def spy(*args, **kwargs):
+            seen.update(kwargs)
+            return real(*args, **kwargs)
+
+        async def probe(provider, url):
+            seen["probed"] = url
+
+        monkeypatch.setattr(mcp2cli, "build_oauth_provider", spy)
+        monkeypatch.setattr(mcp2cli, "auth_probe", probe)
+        monkeypatch.setattr(sys.stdin, "isatty", lambda: False, raising=False)
+        monkeypatch.setenv("MCP2CLI_COMMAND", "mcp-jira")
+
+        assert _cli(monkeypatch, "--mcp", URL, "--oauth", "--auth-login") == 0
+        assert seen["interactive"] is True
+        assert seen["login_hint"] == "mcp-jira --auth-login"
+        assert seen["probed"] == URL
+        assert capsys.readouterr().err == f"logged in: {URL}\n"
+
+    def test_login_failure_exits_with_its_code(self, monkeypatch, capsys):
+        from mcp2cli.auth_store import AuthError, AuthFailure
+
+        async def probe(provider, url):
+            raise AuthError(AuthFailure.STORE_NOT_WRITABLE, "cannot write")
+
+        monkeypatch.setattr(mcp2cli, "auth_probe", probe)
+        assert _cli(monkeypatch, "--mcp", URL, "--oauth", "--auth-login") == 4
+        assert capsys.readouterr().err == "Error: cannot write\n"
+
+    def test_probe_succeeds_unless_server_answers_401(self, monkeypatch):
+        from mcp.shared import _httpx_utils
+        from mcp2cli.auth_store import AuthError
+
+        httpx = _sdk_httpx()
+
+        def factory(status):
+            def make(**kwargs):
+                return httpx.AsyncClient(
+                    transport=httpx.MockTransport(lambda r: httpx.Response(status)),
+                    auth=kwargs.get("auth"),
+                )
+
+            return make
+
+        import anyio
+
+        monkeypatch.setattr(_httpx_utils, "create_mcp_http_client", factory(405))
+        anyio.run(mcp2cli.auth_probe, None, URL)
+        monkeypatch.setattr(_httpx_utils, "create_mcp_http_client", factory(401))
+        with pytest.raises(AuthError):
+            anyio.run(mcp2cli.auth_probe, None, URL)
+
+    def _call_through_provider(self, monkeypatch, server_url):
+        """Replace the MCP handler with one that drives the real provider."""
+
+        def handle(source, *args, oauth_provider=None, **kwargs):
+            async def run():
+                await drive(
+                    oauth_provider, _sdk_httpx().Request("GET", source),
+                    _Server(resource=(401,)),
+                )
+
+            mcp2cli._run_mcp_clean(run, source)
+
+        monkeypatch.setattr(mcp2cli, "handle_mcp", handle)
+        monkeypatch.setattr(sys.stdin, "isatty", lambda: False, raising=False)
+
+    def test_noninteractive_call_exits_3_with_hint(self, monkeypatch, capsys):
+        self._call_through_provider(monkeypatch, AS_URL)
+        monkeypatch.setenv("MCP2CLI_COMMAND", "mcp-jira")
+        code = _cli(monkeypatch, "--mcp", AS_URL, "--oauth", "--list")
+        assert code == 3
+        assert capsys.readouterr().err == (
+            f"Error: login required for {AS_URL}. Run: mcp-jira --auth-login\n"
+        )
+
+    @needs_posix_permissions
+    def test_store_not_writable_exits_4(self, monkeypatch, capsys):
+        store = _seed_as(expires_in=-60)
+        self._call_through_provider(monkeypatch, AS_URL)
+        with _read_only(store.directory):
+            code = _cli(monkeypatch, "--mcp", AS_URL, "--oauth", "--list")
+        assert code == 4
+        assert capsys.readouterr().err.startswith(
+            f"Error: cannot write OAuth credentials to {store.directory}"
+        )

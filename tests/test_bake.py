@@ -886,3 +886,23 @@ class TestBakeRemoveAcrossWorkingDirectories:
         assert r.returncode == 0, r.stderr
         assert not installed.exists(), "the wrapper we installed was not removed"
         assert decoy.exists(), "a same-named file below the new cwd was deleted"
+
+
+def test_auth_flags_are_not_baked(tmp_path):
+    cfg_dir = tmp_path / "config"
+    cache_dir = tmp_path / "cache"
+    for flag in ("--auth-login", "--auth-status", "--auth-logout"):
+        r = _run(
+            "bake", "create", "oauthed",
+            "--mcp", "https://example.com/mcp", "--oauth", flag,
+            config_dir=cfg_dir, cache_dir=cache_dir,
+        )
+        assert r.returncode != 0
+    assert not (cfg_dir / "baked.json").exists()
+
+    argv = _baked_to_argv({
+        "source_type": "mcp", "source": "https://example.com/mcp",
+        "auth_headers": [], "env_vars": {}, "cache_ttl": 3600,
+        "transport": "auto", "oauth": True,
+    })
+    assert not [a for a in argv if a.startswith("--auth-") and a != "--auth-header"]

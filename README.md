@@ -80,8 +80,49 @@ mcp2cli --graphql https://api.example.com/graphql --oauth --oauth-scope "read wr
 mcp2cli --spec ./openapi.json --base-url https://api.example.com --oauth --list
 ```
 
-Tokens are persisted in `~/.cache/mcp2cli/oauth/` so subsequent calls reuse existing tokens
-and refresh automatically when they expire.
+Credentials are stored in `~/.local/state/mcp2cli/auth/` (override with `MCP2CLI_AUTH_DIR`),
+one owner-only file per server, so subsequent calls reuse existing tokens and refresh
+automatically when they expire. Concurrent mcp2cli processes share one login and never open
+more than one browser window.
+
+#### Logging in, checking and logging out
+
+A call that needs you to log in does not open a browser by itself unless it runs in a
+terminal. Everywhere else (agents, scripts, CI) it fails fast and names the command to run:
+
+```text
+Error: login required for https://mcp.example.com/mcp. Run: mcp2cli --mcp https://mcp.example.com/mcp --oauth --auth-login
+```
+
+```bash
+mcp2cli --mcp https://mcp.example.com/mcp --oauth --auth-login    # log in now
+mcp2cli --mcp https://mcp.example.com/mcp --oauth --auth-status   # valid | refreshable | absent
+mcp2cli --mcp https://mcp.example.com/mcp --oauth --auth-logout   # delete the stored login
+```
+
+`--auth-status` makes no network call and prints no secrets; it exits 0 for `valid` and
+`refreshable` and 3 for `absent`. `--auth-logout` succeeds whether or not a login was stored.
+The three flags are mutually exclusive and need `--oauth`.
+
+Exit codes for OAuth failures that need you (everything else stays `1`):
+
+| Code | Meaning |
+| --- | --- |
+| 3 | Login required: run the command named in the message (`--auth-login`). |
+| 4 | The auth directory is not writable: allow writes to it (see the sandbox note below). |
+| 5 | The token endpoint failed temporarily. Stored credentials were kept; retry later. |
+
+Wrappers can set `MCP2CLI_COMMAND` to the name they were invoked as (for example `mcp-jira`);
+the login hint then reads `mcp-jira --auth-login`. A baked tool's hint is
+`mcp2cli @name --auth-login`. A literal `--oauth-client-secret` is never echoed in a hint.
+
+**Sandboxes.** Refreshing a token and logging in write to the auth directory, so a sandboxed
+agent needs write access to `~/.local/state/mcp2cli/auth/` (or your `MCP2CLI_AUTH_DIR`).
+Without it, calls work until the access token expires and then fail with exit code 4.
+
+**Upgrading.** Each server needs one new `--auth-login`: older versions kept tokens in
+`~/.cache/mcp2cli/oauth/`, which mcp2cli no longer reads. Those files are world-readable;
+delete the directory by hand (`rm -rf ~/.cache/mcp2cli/oauth`).
 
 #### Headless hosts — no browser on the machine running mcp2cli
 
@@ -426,6 +467,9 @@ Options:
   --oauth-scope SCOPE     OAuth scope(s) to request
   --oauth-manual-callback Print the auth URL and read the redirect from stdin
                           (for hosts with no reachable browser)
+  --auth-login            Log in now (needs --oauth), then exit
+  --auth-status           Print valid|refreshable|absent, no network (exit 3 if absent)
+  --auth-logout           Delete the stored login, then exit
   --cache-key KEY         Custom cache key
   --cache-ttl SECONDS     Cache TTL (default: 3600)
   --refresh               Bypass cache
