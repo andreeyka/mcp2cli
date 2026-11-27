@@ -394,6 +394,31 @@ class TestPrepareLogin:
         finally:
             provider._close_listener()
 
+    def test_listen_denied_keeps_the_grant(self, monkeypatch):
+        """A sandbox that forbids listening is not a busy port: the
+        registered client and its refresh token must survive."""
+        import errno
+
+        import anyio
+
+        store = _seed(
+            client_id="dcr-id", client=_registered_client(), tokens=_tokens()
+        )
+        before = _bytes(store)
+
+        def deny(host, port):
+            raise PermissionError(errno.EACCES, "listen denied")
+
+        monkeypatch.setattr(mcp2cli, "_bind_callback_server", deny)
+        provider = _build(URL)
+        _initialize(provider)
+
+        with pytest.raises(PermissionError):
+            anyio.run(provider._prepare_login)
+
+        assert _bytes(store) == before
+        assert provider.context.client_info is not None
+
     def test_fresh_port_when_nothing_registered(self):
         provider = self._prepare(_build(URL))
         try:
@@ -1721,8 +1746,28 @@ class TestLockedAuthFlow:
             waited = time.monotonic() - started
 
         assert e.value.failure is AuthFailure.LOGIN_REQUIRED
+        assert e.value.message == (
+            f"another mcp2cli process is holding the login for {AS_URL}; "
+            f"retry, or run: {LOGIN_HINT}"
+        )
         assert waited < 5
         assert server.seen == []
+        assert _bytes(store) == before
+
+    def test_401_with_refresh_token_but_no_client_is_login_required(self):
+        """A record with a refresh token but no client cannot refresh: the
+        flow must not keep re-sending the request for a refresh it cannot do."""
+        from mcp2cli.auth_store import AuthError, AuthFailure
+
+        store = _seed(AS_URL, tokens=_tokens(), expires_at=time.time() + 3600)
+        before = _bytes(store)
+        server = _Server(resource=(401,))
+
+        with pytest.raises(AuthError) as e:
+            _run_flow(_build(AS_URL), server)
+
+        assert e.value.failure is AuthFailure.LOGIN_REQUIRED
+        assert server.kinds == ["resource"]
         assert _bytes(store) == before
 
     def test_exception_during_login_releases_lock_and_keeps_record(self):
@@ -2162,7 +2207,8 @@ class TestAuthFlags:
             monkeypatch, "--mcp", URL, "--oauth-client-id", "other",
             "--oauth-client-secret", "env:SOME_UNSET_VAR", "--auth-status",
         )
-        assert (code, capsys.readouterr().out) == (3, "absent\n")
+        # Client credentials can always fetch a token: renewable, not absent.
+        assert (code, capsys.readouterr().out) == (0, "refreshable\n")
         assert calls == []
 
     def test_status_ignores_flow_validation(self, monkeypatch, capsys):
@@ -2171,7 +2217,7 @@ class TestAuthFlags:
             monkeypatch, "--mcp", URL, "--oauth",
             "--oauth-flow", "client_credentials", "--auth-status",
         )
-        assert (code, capsys.readouterr().out) == (3, "absent\n")
+        assert (code, capsys.readouterr().out) == (0, "refreshable\n")
         assert calls == []
 
     def test_logout_needs_no_secret_and_builds_no_provider(self, monkeypatch, capsys):
@@ -2275,29 +2321,6 @@ class TestAuthFlags:
         assert _cli(monkeypatch, "--mcp", URL, "--oauth", "--auth-login") == 4
         assert capsys.readouterr().err == "Error: cannot write\n"
 
-    def test_probe_succeeds_unless_server_answers_401(self, monkeypatch):
-        from mcp.shared import _httpx_utils
-        from mcp2cli.auth_store import AuthError
-
-        httpx = _sdk_httpx()
-
-        def factory(status):
-            def make(**kwargs):
-                return httpx.AsyncClient(
-                    transport=httpx.MockTransport(lambda r: httpx.Response(status)),
-                    auth=kwargs.get("auth"),
-                )
-
-            return make
-
-        import anyio
-
-        monkeypatch.setattr(_httpx_utils, "create_mcp_http_client", factory(405))
-        anyio.run(mcp2cli.auth_probe, None, URL)
-        monkeypatch.setattr(_httpx_utils, "create_mcp_http_client", factory(401))
-        with pytest.raises(AuthError):
-            anyio.run(mcp2cli.auth_probe, None, URL)
-
     def _call_through_provider(self, monkeypatch, server_url):
         """Replace the MCP handler with one that drives the real provider."""
 
@@ -2332,3 +2355,287 @@ class TestAuthFlags:
         assert capsys.readouterr().err.startswith(
             f"Error: cannot write OAuth credentials to {store.directory}"
         )
+
+
+class TestClientCredentialsStatus:
+    """--auth-status reports client credentials as valid or renewable (spec)."""
+
+    def test_valid_stored_token(self, monkeypatch, capsys):
+        _seed(client_id="my-id", tokens=_tokens(refresh_token=None), expires_at=time.time() + 600)
+        _no_network(monkeypatch)
+        monkeypatch.delenv("SOME_UNSET_VAR", raising=False)
+        code = _cli(
+            monkeypatch, "--mcp", URL, "--oauth-client-id", "my-id",
+            "--oauth-client-secret", "env:SOME_UNSET_VAR", "--auth-status",
+        )
+        assert (code, capsys.readouterr().out) == (0, "valid\n")
+
+    @pytest.mark.parametrize(
+        "record",
+        [
+            None,
+            {"client_id": "my-id", "tokens": "expired"},
+            {"client_id": "another-id", "tokens": "valid"},
+        ],
+    )
+    def test_anything_else_is_refreshable(self, monkeypatch, capsys, record):
+        if record is not None:
+            expires_at = time.time() + (600 if record["tokens"] == "valid" else -60)
+            _seed(
+                client_id=record["client_id"],
+                tokens=_tokens(refresh_token=None),
+                expires_at=expires_at,
+            )
+        _no_network(monkeypatch)
+        code = _cli(
+            monkeypatch, "--mcp", URL, "--oauth-client-id", "my-id",
+            "--oauth-client-secret", "literal", "--auth-status",
+        )
+        assert (code, capsys.readouterr().out) == (0, "refreshable\n")
+
+    def test_explicit_flow_is_client_credentials(self, monkeypatch, capsys):
+        _no_network(monkeypatch)
+        code = _cli(
+            monkeypatch, "--mcp", URL, "--oauth-client-id", "my-id",
+            "--oauth-client-secret", "literal",
+            "--oauth-flow", "client_credentials", "--auth-status",
+        )
+        assert (code, capsys.readouterr().out) == (0, "refreshable\n")
+
+    def test_authorization_code_with_secret_is_still_a_user_login(self, monkeypatch, capsys):
+        _no_network(monkeypatch)
+        code = _cli(
+            monkeypatch, "--mcp", URL, "--oauth-client-id", "my-id",
+            "--oauth-client-secret", "literal",
+            "--oauth-flow", "authorization_code", "--auth-status",
+        )
+        assert (code, capsys.readouterr().out) == (3, "absent\n")
+
+
+# ---------------------------------------------------------------------------
+# CLI through the real transports (no network: every client factory is mocked)
+# ---------------------------------------------------------------------------
+
+
+def _route_clients(monkeypatch, responder):
+    """Send every HTTP client mcp2cli builds, streamable and SSE, to *responder*.
+
+    ``_streamable_streams`` and ``auth_probe`` look the SDK's client factory
+    up when called; ``sse_client`` binds it as a default argument, so it is
+    handed the same factory explicitly.
+    """
+    from mcp.client import sse
+    from mcp.shared import _httpx_utils
+
+    httpx = _sdk_httpx()
+
+    def factory(headers=None, timeout=None, auth=None):
+        return httpx.AsyncClient(
+            transport=httpx.MockTransport(responder),
+            headers=headers,
+            auth=auth,
+            follow_redirects=True,
+        )
+
+    real_sse = sse.sse_client
+    monkeypatch.setattr(_httpx_utils, "create_mcp_http_client", factory)
+    monkeypatch.setattr(
+        sse,
+        "sse_client",
+        lambda url, **kwargs: real_sse(url, httpx_client_factory=factory, **kwargs),
+    )
+
+
+def _mcp_endpoint(server):
+    """*server*, with the SSE transport's GET on the MCP URL answered 405."""
+    httpx = _sdk_httpx()
+
+    def respond(request):
+        if _kind(request) == "resource" and request.method == "GET":
+            server.seen.append(("sse", request.headers.get("authorization")))
+            return httpx.Response(405, request=request)
+        return server(request)
+
+    return respond
+
+
+class TestAuthErrorStopsTransportFallback:
+    """An auth failure on the streamable transport is final under
+    ``--transport auto``: no second locked flow over SSE."""
+
+    @pytest.fixture(autouse=True)
+    def _noninteractive(self, monkeypatch):
+        monkeypatch.setattr(sys.stdin, "isatty", lambda: False, raising=False)
+        monkeypatch.setenv("MCP2CLI_COMMAND", "mcp-jira")
+        monkeypatch.delenv("MCP2CLI_DEBUG", raising=False)
+
+    @pytest.mark.parametrize(
+        "argv", [["--list"], ["--schema", "anything"]], ids=["run_mcp_http", "fetch_tools"]
+    )
+    def test_login_required_exits_3_after_one_flow(self, monkeypatch, capsys, argv):
+        server = _Server(resource=(401,))
+        _route_clients(monkeypatch, _mcp_endpoint(server))
+
+        code = _cli(monkeypatch, "--mcp", AS_URL, "--oauth", *argv)
+
+        assert code == 3
+        assert (
+            f"Error: login required for {AS_URL}. Run: mcp-jira --auth-login\n"
+            in capsys.readouterr().err
+        )
+        assert server.kinds == ["resource"]
+
+    def test_transient_refresh_failure_refreshes_once(self, monkeypatch, capsys):
+        store = _seed_as(expires_in=-60)
+        before = _bytes(store)
+        server = _Server(resource=(401,), token=(503, {}))
+        _route_clients(monkeypatch, _mcp_endpoint(server))
+
+        code = _cli(monkeypatch, "--mcp", AS_URL, "--oauth", "--list")
+
+        assert code == 5
+        assert server.kinds.count("token") == 1
+        assert "sse" not in server.kinds
+        assert _bytes(store) == before
+
+
+class TestAuthLoginOutcome:
+    """--auth-login succeeds only when a login is actually stored."""
+
+    @pytest.fixture(autouse=True)
+    def _env(self, monkeypatch):
+        monkeypatch.delenv("MCP2CLI_COMMAND", raising=False)
+        monkeypatch.delenv("MCP2CLI_DEBUG", raising=False)
+
+    def test_valid_login_succeeds(self, monkeypatch, capsys):
+        _seed_as()
+        server = _Server(resource=(200,))
+        _route_clients(monkeypatch, server)
+
+        assert _cli(monkeypatch, "--mcp", AS_URL, "--oauth", "--auth-login") == 0
+        assert capsys.readouterr().err == f"logged in: {AS_URL}\n"
+        assert server.seen == [("resource", "Bearer AT")]
+
+    def test_server_error_is_not_a_login(self, monkeypatch, capsys):
+        server = _Server(resource=(503,))
+        _route_clients(monkeypatch, server)
+
+        code = _cli(monkeypatch, "--mcp", AS_URL, "--oauth", "--auth-login")
+
+        assert code == 1
+        assert capsys.readouterr().err == (
+            f"Error: login for {AS_URL} did not complete: the server answered "
+            "HTTP 503; nothing was stored\n"
+        )
+        assert not _store(AS_URL).record_path.exists()
+
+    def test_no_authorization_request_is_not_a_login(self, monkeypatch, capsys):
+        server = _Server(resource=(405,))
+        _route_clients(monkeypatch, server)
+
+        code = _cli(monkeypatch, "--mcp", AS_URL, "--oauth", "--auth-login")
+
+        assert code == 1
+        assert capsys.readouterr().err == (
+            f"Error: login for {AS_URL} did not complete: the server answered "
+            "HTTP 405 and did not request authorization; nothing was stored\n"
+        )
+        assert not _store(AS_URL).record_path.exists()
+
+    def test_401_after_login_did_not_complete(self, monkeypatch, capsys):
+        httpx = _sdk_httpx()
+        monkeypatch.setattr(mcp2cli, "_find_free_port", lambda: 45679)
+        real_build = mcp2cli.build_oauth_provider
+
+        def build(*args, **kwargs):
+            provider = real_build(*args, **kwargs)
+            original = provider.context.redirect_handler
+
+            async def paste_callback(url):
+                await original(url)
+                state = httpx.URL(url).params["state"]
+                monkeypatch.setattr(
+                    sys, "stdin",
+                    io.StringIO(f"http://127.0.0.1:45679/callback?code=C&state={state}\n"),
+                )
+
+            provider.context.redirect_handler = paste_callback
+            return provider
+
+        monkeypatch.setattr(mcp2cli, "build_oauth_provider", build)
+        server = _Server(resource=(401,))
+        _route_clients(monkeypatch, server)
+
+        code = _cli(
+            monkeypatch, "--mcp", AS_URL, "--oauth", "--oauth-manual-callback",
+            "--auth-login",
+        )
+
+        assert code == 1
+        assert capsys.readouterr().err.endswith(
+            f"Error: login for {AS_URL} did not complete: the server still answered "
+            "HTTP 401 after authorization; check the server and the --oauth-* options\n"
+        )
+        assert server.kinds.count("token") == 1
+
+    def test_connection_error_is_one_clean_line(self, monkeypatch, capsys):
+        httpx = _sdk_httpx()
+
+        def refuse(request):
+            raise httpx.ConnectError("connection refused", request=request)
+
+        _route_clients(monkeypatch, refuse)
+
+        code = _cli(monkeypatch, "--mcp", AS_URL, "--oauth", "--auth-login")
+
+        assert code == 1
+        err = capsys.readouterr().err
+        assert "Traceback" not in err
+        assert err.startswith("Error: ")
+        assert "connection refused" in err
+        assert err.count("\n") == 1
+
+
+class TestAuthLogoutGuarded:
+    @needs_posix_permissions
+    def test_read_only_store_exits_4(self, monkeypatch, capsys):
+        store = _seed_as()
+        with _read_only(store.directory):
+            code = _cli(monkeypatch, "--mcp", AS_URL, "--oauth", "--auth-logout")
+        assert code == 4
+        assert capsys.readouterr().err.startswith(
+            f"Error: cannot write OAuth credentials to {store.directory}"
+        )
+        assert store.record_path.exists()
+
+    def test_waits_for_the_lock_and_names_the_login(self, tmp_path, monkeypatch, capsys):
+        monkeypatch.setattr(mcp2cli, "LOCK_WAIT_NONINTERACTIVE", 0.3)
+        monkeypatch.setenv("MCP2CLI_COMMAND", "mcp-jira")
+        store = _seed_as()
+        with _lock_holder(tmp_path):
+            code = _cli(monkeypatch, "--mcp", AS_URL, "--oauth", "--auth-logout")
+        assert code == 3
+        assert capsys.readouterr().err == (
+            f"Error: another mcp2cli process is holding the login for {AS_URL}; "
+            "retry, or run: mcp-jira --auth-login\n"
+        )
+        assert store.record_path.exists()
+
+    def test_deletes_under_the_lock(self, monkeypatch, capsys):
+        from mcp2cli.auth_store import AuthStore
+
+        store = _seed_as()
+        held = []
+        real_delete = AuthStore.delete
+
+        def delete(self):
+            held.append(self.holds_lock)
+            real_delete(self)
+
+        monkeypatch.setattr(AuthStore, "delete", delete)
+        assert _cli(monkeypatch, "--mcp", AS_URL, "--oauth", "--auth-logout") == 0
+        assert held == [True]
+        assert not store.record_path.exists()
+        other = _store(AS_URL)
+        other.acquire(0.5)
+        other.release()

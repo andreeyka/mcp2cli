@@ -40,6 +40,8 @@ class AuthFailure(str, Enum):
     STORE_NOT_WRITABLE = ("store_not_writable", 4)
     # Transient token-endpoint failure: the stored credentials may still be good.
     REFRESH_UNAVAILABLE = ("refresh_unavailable", 5)
+    # --auth-login ran but stored no usable login; running it again would not help.
+    LOGIN_NOT_COMPLETED = ("login_not_completed", 1)
 
 
 class AuthError(Exception):
@@ -47,6 +49,14 @@ class AuthError(Exception):
         super().__init__(message)
         self.failure = failure
         self.message = message
+
+
+class LockBusy(Exception):
+    """Another process kept the record's lock for the whole wait."""
+
+    def __init__(self, server_url: str) -> None:
+        super().__init__(f"the credential lock for {server_url} is busy")
+        self.server_url = server_url
 
 
 class TokenState(str, Enum):
@@ -132,21 +142,15 @@ class AuthStore:
         return True
 
     def acquire(self, timeout: float) -> None:
+        """Take the record's lock; raise :class:`LockBusy` after *timeout*
+        seconds, or ``OSError`` when the directory or lock file is unwritable."""
         if self.holds_lock:
             return
+        self._ensure_directory()
         try:
-            self._ensure_directory()
             self._lock.acquire(timeout=timeout)
         except filelock.Timeout:
-            raise AuthError(
-                AuthFailure.LOGIN_REQUIRED,
-                f"another mcp2cli process is holding the login for {self.server_url}",
-            ) from None
-        except OSError as exc:
-            raise AuthError(
-                AuthFailure.STORE_NOT_WRITABLE,
-                f"cannot write the credential store at {self.directory}: {exc}",
-            ) from exc
+            raise LockBusy(self.server_url) from None
 
     def release(self) -> None:
         if self.holds_lock:

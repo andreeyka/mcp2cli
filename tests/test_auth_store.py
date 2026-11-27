@@ -9,10 +9,10 @@ import pytest
 from mcp.shared.auth import OAuthToken
 
 from mcp2cli.auth_store import (
-    AuthError,
     AuthFailure,
     AuthRecord,
     AuthStore,
+    LockBusy,
     TokenState,
     server_key_for,
 )
@@ -92,6 +92,7 @@ def test_exit_codes():
     assert AuthFailure.LOGIN_REQUIRED.exit_code == 3
     assert AuthFailure.STORE_NOT_WRITABLE.exit_code == 4
     assert AuthFailure.REFRESH_UNAVAILABLE.exit_code == 5
+    assert AuthFailure.LOGIN_NOT_COMPLETED.exit_code == 1
     assert AuthFailure.LOGIN_REQUIRED == "login_required"
 
 
@@ -138,12 +139,9 @@ def test_lock_excludes_other_process(tmp_path):
     try:
         _wait_for(ready)
         store = AuthStore(URL, directory=tmp_path)
-        with pytest.raises(AuthError) as e:
+        with pytest.raises(LockBusy) as e:
             store.acquire(0.3)
-        assert e.value.failure is AuthFailure.LOGIN_REQUIRED
-        assert e.value.message == (
-            f"another mcp2cli process is holding the login for {URL}"
-        )
+        assert e.value.server_url == URL
         release.touch()
         assert holder.wait(timeout=10) == 0
     finally:
@@ -165,5 +163,20 @@ def test_is_writable(tmp_path):
     try:
         assert not AuthStore(URL, directory=d).is_writable()
         assert AuthStore(URL, directory=d).load() is None
+    finally:
+        d.chmod(0o700)
+
+
+@pytest.mark.skipif(
+    os.name != "posix" or os.geteuid() == 0, reason="needs POSIX permissions"
+)
+def test_acquire_on_read_only_directory_raises_os_error(tmp_path):
+    """The store reports the OS failure; mapping it to an exit code is the CLI's job."""
+    d = tmp_path / "auth"
+    d.mkdir()
+    d.chmod(0o500)
+    try:
+        with pytest.raises(PermissionError):
+            AuthStore(URL, directory=d).acquire(0.3)
     finally:
         d.chmod(0o700)

@@ -8,6 +8,7 @@ __version__ = _pkg_version("mcp2cli")
 
 import argparse
 import copy
+import errno
 import hashlib
 import hmac
 import json
@@ -42,7 +43,7 @@ if TYPE_CHECKING:
     from mcp.client.auth.oauth2 import OAuthContext
     from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
 
-    from mcp2cli.auth_store import AuthError, AuthRecord, AuthStore
+    from mcp2cli.auth_store import AuthError, AuthRecord, AuthStore, TokenState
 
 IS_WINDOWS = os.name == "nt"
 
@@ -1080,6 +1081,10 @@ class RecordTokenStorage:
     def set_static_client(self, client: OAuthClientInformationFull) -> None:
         self._static_client = client
 
+    def token_state(self) -> TokenState:
+        """State of the tokens issued to the client in use, as of now."""
+        return self._record.token_state(self.client_id, time.time())
+
 
 class _CallbackHandler(BaseHTTPRequestHandler):
     """HTTP handler that captures the OAuth authorization code callback."""
@@ -1219,6 +1224,44 @@ def _prompt_oauth_callback(attempts: int = 3) -> tuple[str, str, str | None]:
             print(f"{exc} ({remaining} attempt(s) left)", file=sys.stderr)
 
 
+# Binding a port another socket holds; any other bind error is not "busy".
+_ADDR_IN_USE = {errno.EADDRINUSE}
+if sys.platform == "win32":
+    _ADDR_IN_USE.add(errno.WSAEADDRINUSE)
+
+
+def _store_not_writable(store: AuthStore) -> AuthError:
+    from mcp2cli.auth_store import AuthError, AuthFailure
+
+    return AuthError(
+        AuthFailure.STORE_NOT_WRITABLE,
+        f"cannot write OAuth credentials to {store.directory}; allow writes "
+        "to it or set MCP2CLI_AUTH_DIR. Stored credentials were left untouched.",
+    )
+
+
+def _lock_busy(server_url: str, login_hint: str) -> AuthError:
+    from mcp2cli.auth_store import AuthError, AuthFailure
+
+    return AuthError(
+        AuthFailure.LOGIN_REQUIRED,
+        f"another mcp2cli process is holding the login for {server_url}; "
+        f"retry, or run: {login_hint}",
+    )
+
+
+def _acquire_store(store: AuthStore, timeout: float, login_hint: str) -> None:
+    """Take the store's lock, mapping its failures to the CLI's auth errors."""
+    from mcp2cli.auth_store import LockBusy
+
+    try:
+        store.acquire(timeout)
+    except LockBusy as exc:
+        raise _lock_busy(exc.server_url, login_hint) from None
+    except OSError as exc:
+        raise _store_not_writable(store) from exc
+
+
 LOCK_WAIT_NONINTERACTIVE = 30.0
 LOCK_WAIT_INTERACTIVE = 330.0  # covers the 300 s wait for the browser callback
 
@@ -1318,8 +1361,6 @@ class _LockedAuthFlow:
         Returns False only when ``wait`` is False and another flow holds
         the change lock. Both locks are kept until ``_end_change``.
         """
-        from mcp2cli.auth_store import AuthError, AuthFailure
-
         if state.owns_change:
             return True
         if wait:
@@ -1339,14 +1380,12 @@ class _LockedAuthFlow:
             if not self.needs_user:
                 storage.memory_only = True
                 return True
-            raise AuthError(
-                AuthFailure.STORE_NOT_WRITABLE,
-                f"cannot write OAuth credentials to {store.directory}; allow writes "
-                "to it or set MCP2CLI_AUTH_DIR. Stored credentials were left untouched.",
-            )
+            raise _store_not_writable(store)
         if not store.holds_lock:
             timeout = LOCK_WAIT_INTERACTIVE if self.interactive else LOCK_WAIT_NONINTERACTIVE
-            await anyio.to_thread.run_sync(store.acquire, timeout)
+            await anyio.to_thread.run_sync(
+                _acquire_store, store, timeout, self.login_hint
+            )
             state.holds_file_lock = True
         return True
 
@@ -1392,7 +1431,14 @@ class _LockedAuthFlow:
         if not state.adopted and on_disk is not None and on_disk != sent:
             state.adopted = True  # someone else already fixed it
             return False
-        if not state.refreshed and on_disk is not None and on_disk.refresh_token:
+        if (
+            not state.refreshed
+            and on_disk is not None
+            and on_disk.refresh_token
+            # What ``can_refresh_token()`` will see once the flow re-reads
+            # the record: without a client a forced refresh never runs.
+            and await storage.get_client_info() is not None
+        ):
             state.force_refresh = True  # one refresh attempt
             return False
         if self.needs_user and not self.interactive:
@@ -1495,6 +1541,15 @@ class _LockedAuthFlow:
             self._listener = None
 
 
+def _uses_client_credentials(
+    flow: str, client_id: str | None, client_secret: str | None
+) -> bool:
+    """Whether the OAuth flags select the client-credentials grant."""
+    return flow == "client_credentials" or bool(
+        flow == "auto" and client_id and client_secret
+    )
+
+
 def build_oauth_provider(
     server_url: str,
     *,
@@ -1546,12 +1601,7 @@ def build_oauth_provider(
 
     store = AuthStore(server_url)
 
-    use_client_credentials = (
-        flow == "client_credentials"
-        or (flow == "auto" and client_id and client_secret)
-    )
-
-    if use_client_credentials:
+    if _uses_client_credentials(flow, client_id, client_secret):
         from mcp.client.auth.extensions.client_credentials import (
             ClientCredentialsOAuthProvider,
         )
@@ -1770,8 +1820,11 @@ def build_oauth_provider(
                             parsed.hostname or "127.0.0.1", parsed.port
                         )
                         return registered
-                    except OSError:
-                        pass
+                    except OSError as exc:
+                        # Only a busy port justifies a new client; a denied
+                        # listen (a sandbox) must not cost the grant.
+                        if exc.errno not in _ADDR_IN_USE:
+                            raise
                 # Another program holds the registered port: register a new
                 # client for a new port (issue #54).
                 storage.clear_grant()
@@ -3161,13 +3214,16 @@ def _bake_list() -> None:
         print(f"{name:<20} {st:<10} {src:<50}")
 
 
-def _mask_secret(value: str) -> str:
-    """Mask a secret for display.
+def _is_secret_reference(value: str) -> bool:
+    """``env:`` and ``file:`` values name where a secret lives; they are
+    not secrets and may be shown."""
+    return value.startswith(("env:", "file:"))
 
-    ``env:`` and ``file:`` values are references, not secrets, and stay
-    readable so the config remains diagnosable.
-    """
-    if value.startswith("env:") or value.startswith("file:"):
+
+def _mask_secret(value: str) -> str:
+    """Mask a secret for display; references stay readable so the config
+    remains diagnosable."""
+    if _is_secret_reference(value):
         return value
     return value[:4] + "****" if len(value) > 4 else "****"
 
@@ -3792,6 +3848,16 @@ def _exc_leaves(exc: BaseException) -> list[BaseException]:
     return [leaf for child in nested for leaf in _exc_leaves(child)]
 
 
+def _auth_error_leaf(exc: BaseException) -> AuthError | None:
+    """The auth failure inside *exc*, however deeply grouped, if any."""
+    from mcp2cli.auth_store import AuthError
+
+    for leaf in _exc_leaves(exc):
+        if isinstance(leaf, AuthError):
+            return leaf
+    return None
+
+
 def _exc_message(exc: BaseException) -> str:
     """Flatten an exception group into one terminal-safe line."""
     parts = []
@@ -3855,11 +3921,17 @@ def _quiet_windows_resets(fn):
 
 
 def _run_mcp_clean(fn, source: str):
-    """Run an MCP coroutine, reporting failures as one clean error line.
+    """Run an MCP coroutine, reporting failures as one clean error line."""
+    return _run_clean(fn, f"cannot use MCP server at {source}")
+
+
+def _run_clean(fn, failure: str):
+    """Run a coroutine, reporting failures as one ``Error: {failure}: ...`` line.
 
     Transport failures (bad URL, refused connection, 401/403) otherwise reach
     the terminal as a multi-level anyio ExceptionGroup traceback with the
-    actual cause buried at the bottom. Set MCP2CLI_DEBUG=1 for the traceback.
+    actual cause buried at the bottom; an auth failure exits with its own
+    code. Set MCP2CLI_DEBUG=1 for the traceback.
     """
     try:
         return anyio.run(_quiet_windows_resets(fn))
@@ -3871,11 +3943,9 @@ def _run_mcp_clean(fn, source: str):
         leaves = _exc_leaves(exc)
         if len(leaves) == 1 and isinstance(leaves[0], (SystemExit, KeyboardInterrupt)):
             raise leaves[0]
-        from mcp2cli.auth_store import AuthError
-
-        for leaf in leaves:
-            if isinstance(leaf, AuthError):
-                _exit_auth_error(leaf)
+        auth_error = _auth_error_leaf(exc)
+        if auth_error is not None:
+            _exit_auth_error(auth_error)
         if os.environ.get("MCP2CLI_DEBUG"):
             raise
         message = _exc_message(exc)
@@ -3892,7 +3962,7 @@ def _run_mcp_clean(fn, source: str):
             )
         else:
             hint = ""
-        print(f"Error: cannot use MCP server at {source}: {message}{hint}", file=sys.stderr)
+        print(f"Error: {failure}: {message}{hint}", file=sys.stderr)
         sys.exit(1)
 
 
@@ -4037,7 +4107,11 @@ def run_mcp_http(
         else:  # auto
             try:
                 return await _with_streamable()
-            except Exception:
+            except Exception as exc:
+                # An auth failure is about the server, not the transport:
+                # SSE would only run the whole locked flow a second time.
+                if _auth_error_leaf(exc) is not None:
+                    raise
                 return await _with_sse()
 
     rc = _run_mcp_clean(_run, url)
@@ -5379,7 +5453,10 @@ def _fetch_mcp_tools(
             else:  # auto
                 try:
                     await _via_streamable()
-                except Exception:
+                except Exception as exc:
+                    # See run_mcp_http: an auth failure is final.
+                    if _auth_error_leaf(exc) is not None:
+                        raise
                     await _via_sse()
 
     _run_mcp_clean(_run, source)
@@ -5778,7 +5855,7 @@ def _login_hint(pre_args, bake_name: str | None) -> str:
         argv += ["--oauth-client-id", pre_args.oauth_client_id]
     secret = pre_args.oauth_client_secret
     if secret:
-        if not secret.startswith(("env:", "file:")):
+        if not _is_secret_reference(secret):
             secret = "<client-secret>"
         argv += ["--oauth-client-secret", secret]
     if pre_args.oauth_scope:
@@ -5866,24 +5943,87 @@ def _setup_oauth(pre_args, bake_name: str | None = None):
     )
 
 
-async def auth_probe(provider, url: str) -> None:
-    """Send one request through *provider*, so a login happens if one is due.
+async def auth_probe(provider: _LockedAuthFlow, url: str) -> None:
+    """Send one request through *provider*, so a login happens if one is due,
+    and fail unless the server accepted credentials the provider holds.
 
-    Any answer but 401 means the credentials were accepted.
+    A 401 means even a fresh login was refused. For a user's login the
+    record must also hold a token afterwards: a server that answers without
+    asking for authorization (a public URL, a 404/405 routed before auth)
+    or fails with a 5xx stored nothing, and the next call would just ask for
+    ``--auth-login`` again.
     """
     from mcp.shared._httpx_utils import create_mcp_http_client
 
-    from mcp2cli.auth_store import AuthError, AuthFailure
+    from mcp2cli.auth_store import AuthError, AuthFailure, TokenState
 
     async with create_mcp_http_client(auth=provider) as client:
         async with client.stream("GET", url) as response:
             status = response.status_code
+    prefix = f"login for {url} did not complete: the server"
     if status == 401:
         raise AuthError(
-            AuthFailure.LOGIN_REQUIRED,
-            f"{url} still answered 401 after login; check the server and the "
-            "--oauth-* options",
+            AuthFailure.LOGIN_NOT_COMPLETED,
+            f"{prefix} still answered HTTP 401 after authorization; check the "
+            "server and the --oauth-* options",
         )
+    if not provider.needs_user:
+        return
+    storage = provider.context.storage
+    storage.reload()
+    stored = storage.token_state() is not TokenState.ABSENT
+    if status >= 500:
+        detail = "" if stored else "; nothing was stored"
+        raise AuthError(
+            AuthFailure.LOGIN_NOT_COMPLETED,
+            f"{prefix} answered HTTP {status}{detail}",
+        )
+    if not stored:
+        raise AuthError(
+            AuthFailure.LOGIN_NOT_COMPLETED,
+            f"{prefix} answered HTTP {status} and did not request authorization; "
+            "nothing was stored",
+        )
+
+
+def _auth_status(pre_args, url: str) -> TokenState:
+    """The stored login's state for these flags; reads only the record.
+
+    Client credentials can always fetch a new token, so they are never
+    ``absent``. The flow is decided from the raw flags with the rule
+    ``build_oauth_provider`` applies, without resolving the secret.
+    """
+    from mcp2cli.auth_store import AuthStore, TokenState
+
+    record = AuthStore(url).load()
+    client_id = (
+        resolve_secret(pre_args.oauth_client_id)
+        if pre_args.oauth_client_id
+        else record.client.client_id if record and record.client else None
+    )
+    state = (
+        record.token_state(client_id, time.time()) if record else TokenState.ABSENT
+    )
+    client_credentials = _uses_client_credentials(
+        pre_args.oauth_flow, pre_args.oauth_client_id, pre_args.oauth_client_secret
+    )
+    if client_credentials and state is not TokenState.VALID:
+        return TokenState.REFRESHABLE
+    return state
+
+
+def _auth_logout(url: str, login_hint: str) -> None:
+    """Delete the record under its lock, so no refresh or login is mid-write."""
+    from mcp2cli.auth_store import AuthStore
+
+    store = AuthStore(url)
+    _acquire_store(store, LOCK_WAIT_NONINTERACTIVE, login_hint)
+    try:
+        store.delete()
+    except OSError as exc:
+        raise _store_not_writable(store) from exc
+    finally:
+        store.release()
 
 
 def _handle_auth_flags(pre_args, bake_name: str | None) -> None:
@@ -5897,36 +6037,23 @@ def _handle_auth_flags(pre_args, bake_name: str | None) -> None:
     if not _oauth_enabled(pre_args):
         print("Error: --auth-* flags require --oauth", file=sys.stderr)
         sys.exit(1)
-    from mcp2cli.auth_store import AuthError, AuthFailure, AuthStore, TokenState
+    from mcp2cli.auth_store import AuthError, AuthFailure, TokenState
 
     url = _require_oauth_server_url(pre_args)
     if pre_args.auth_logout:
-        AuthStore(url).delete()
+        try:
+            _auth_logout(url, _login_hint(pre_args, bake_name))
+        except AuthError as err:
+            _exit_auth_error(err)
         print(f"logged out: {url}", file=sys.stderr)
     elif pre_args.auth_status:
-        record = AuthStore(url).load()
-        client_id = (
-            resolve_secret(pre_args.oauth_client_id)
-            if pre_args.oauth_client_id
-            else record.client.client_id if record and record.client else None
-        )
-        state = (
-            record.token_state(client_id, time.time())
-            if record
-            else TokenState.ABSENT
-        )
+        state = _auth_status(pre_args, url)
         print(state.value)
         if state is TokenState.ABSENT:
             sys.exit(AuthFailure.LOGIN_REQUIRED.exit_code)
     else:
         provider = _setup_oauth(pre_args, bake_name)
-        try:
-            anyio.run(auth_probe, provider, url)
-        except BaseException as exc:
-            for leaf in _exc_leaves(exc):
-                if isinstance(leaf, AuthError):
-                    _exit_auth_error(leaf)
-            raise
+        _run_clean(lambda: auth_probe(provider, url), f"cannot log in to {url}")
         print(f"logged in: {url}", file=sys.stderr)
     sys.exit(0)
 
