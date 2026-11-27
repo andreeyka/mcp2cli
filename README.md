@@ -101,14 +101,19 @@ mcp2cli --mcp https://mcp.example.com/mcp --oauth --auth-logout   # delete the s
 ```
 
 `--auth-status` makes no network call and prints no secrets; it exits 0 for `valid` and
-`refreshable` and 3 for `absent`. `--auth-logout` succeeds whether or not a login was stored.
+`refreshable` and 3 for `absent`. A client-credentials setup is never `absent`: it reports
+`valid` while a stored token lasts and `refreshable` otherwise. `--auth-login` succeeds only
+when the server accepted the login and a token is stored; a server that answers without
+asking for authorization (for example a 404 or 405 before auth) or with a 5xx exits 1 and
+stores nothing. `--auth-logout` succeeds whether or not a login was stored.
 The three flags are mutually exclusive and need `--oauth`.
 
-Exit codes for OAuth failures that need you (everything else stays `1`):
+Exit codes for OAuth failures (any other failure exits `1` as before):
 
 | Code | Meaning |
 | --- | --- |
-| 3 | Login required: run the command named in the message (`--auth-login`). |
+| 1 | `--auth-login` did not complete (`login for URL did not complete: ...`): the server still answered 401, never asked for authorization, or failed with a 5xx. Check the server URL and the `--oauth-*` options; after a 5xx, retry later. |
+| 3 | Login required: run the command named in the message (`--auth-login`). Also used when another mcp2cli process holds the login lock for the whole wait: `another mcp2cli process is holding the login for URL; retry, or run: ...`. |
 | 4 | The auth directory is not writable: allow writes to it (see the sandbox note below). |
 | 5 | The token endpoint failed temporarily. Stored credentials were kept; retry later. |
 
@@ -118,7 +123,9 @@ the login hint then reads `mcp-jira --auth-login`. A baked tool's hint is
 
 **Sandboxes.** Refreshing a token and logging in write to the auth directory, so a sandboxed
 agent needs write access to `~/.local/state/mcp2cli/auth/` (or your `MCP2CLI_AUTH_DIR`).
-Without it, calls work until the access token expires and then fail with exit code 4.
+Without it, calls work until the access token expires; after that a user login (authorization
+code) fails with exit code 4 and keeps its refresh token, while client credentials fetch a
+new token for each call and keep it in memory only.
 
 **Upgrading.** Each server needs one new `--auth-login`: older versions kept tokens in
 `~/.cache/mcp2cli/oauth/`, which mcp2cli no longer reads. Those files are world-readable;
