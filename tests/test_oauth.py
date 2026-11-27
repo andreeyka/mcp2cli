@@ -2135,8 +2135,55 @@ class TestAuthFlags:
     def test_status_makes_no_network_call(self, monkeypatch, capsys):
         _seed(client_id="x", tokens=_tokens(), expires_at=time.time() - 60)
         _no_network(monkeypatch)
-        _cli(monkeypatch, "--mcp", URL, "--oauth", "--auth-status")
-        assert "network used" not in capsys.readouterr().err
+        code = _cli(monkeypatch, "--mcp", URL, "--oauth", "--auth-status")
+        # client "x" is not the registered client (none): the record is not ours
+        assert code == 3
+        assert capsys.readouterr().out == "absent\n"
+
+    def _spy_provider(self, monkeypatch):
+        calls = []
+        real = mcp2cli.build_oauth_provider
+        monkeypatch.setattr(
+            mcp2cli, "build_oauth_provider",
+            lambda *a, **k: calls.append(1) or real(*a, **k),
+        )
+        monkeypatch.delenv("SOME_UNSET_VAR", raising=False)
+        return calls
+
+    def test_status_needs_no_secret_and_builds_no_provider(self, monkeypatch, capsys):
+        _seed(client_id="AgentGateway", tokens=_tokens(), expires_at=time.time() + 600)
+        calls = self._spy_provider(monkeypatch)
+        code = _cli(
+            monkeypatch, "--mcp", URL, "--oauth-client-id", "AgentGateway",
+            "--oauth-client-secret", "env:SOME_UNSET_VAR", "--auth-status",
+        )
+        assert (code, capsys.readouterr().out) == (0, "valid\n")
+        code = _cli(
+            monkeypatch, "--mcp", URL, "--oauth-client-id", "other",
+            "--oauth-client-secret", "env:SOME_UNSET_VAR", "--auth-status",
+        )
+        assert (code, capsys.readouterr().out) == (3, "absent\n")
+        assert calls == []
+
+    def test_status_ignores_flow_validation(self, monkeypatch, capsys):
+        calls = self._spy_provider(monkeypatch)
+        code = _cli(
+            monkeypatch, "--mcp", URL, "--oauth",
+            "--oauth-flow", "client_credentials", "--auth-status",
+        )
+        assert (code, capsys.readouterr().out) == (3, "absent\n")
+        assert calls == []
+
+    def test_logout_needs_no_secret_and_builds_no_provider(self, monkeypatch, capsys):
+        store = _seed(client_id="AgentGateway", tokens=_tokens())
+        calls = self._spy_provider(monkeypatch)
+        code = _cli(
+            monkeypatch, "--mcp", URL, "--oauth-client-id", "AgentGateway",
+            "--oauth-client-secret", "env:SOME_UNSET_VAR", "--auth-logout",
+        )
+        assert code == 0
+        assert not store.record_path.exists()
+        assert calls == []
 
     def test_status_valid_exits_0(self, monkeypatch, capsys):
         _seed(client_id="AgentGateway", tokens=_tokens(), expires_at=time.time() + 600)

@@ -5798,23 +5798,14 @@ def _exit_auth_error(err: AuthError) -> NoReturn:
     sys.exit(err.failure.exit_code)
 
 
-def _setup_oauth(pre_args, bake_name: str | None = None):
-    """Build OAuth provider if --oauth flags are present.
-
-    Returns oauth_provider or None.  Exits on invalid flag combinations.
-    """
-    use_oauth = (
+def _oauth_enabled(pre_args) -> bool:
+    return bool(
         pre_args.oauth or pre_args.oauth_client_id or pre_args.oauth_client_secret
     )
-    if not use_oauth:
-        return None
 
-    if pre_args.oauth_client_secret and not pre_args.oauth_client_id:
-        print(
-            "Error: --oauth-client-id is required with --oauth-client-secret",
-            file=sys.stderr,
-        )
-        sys.exit(1)
+
+def _require_oauth_server_url(pre_args) -> str:
+    """The OAuth server URL; exits when this source cannot use OAuth."""
     if pre_args.mcp_stdio:
         print(
             "Error: OAuth is not supported with --mcp-stdio", file=sys.stderr
@@ -5827,6 +5818,24 @@ def _setup_oauth(pre_args, bake_name: str | None = None):
             file=sys.stderr,
         )
         sys.exit(1)
+    return server_url
+
+
+def _setup_oauth(pre_args, bake_name: str | None = None):
+    """Build OAuth provider if --oauth flags are present.
+
+    Returns oauth_provider or None.  Exits on invalid flag combinations.
+    """
+    if not _oauth_enabled(pre_args):
+        return None
+
+    if pre_args.oauth_client_secret and not pre_args.oauth_client_id:
+        print(
+            "Error: --oauth-client-id is required with --oauth-client-secret",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    server_url = _require_oauth_server_url(pre_args)
     client_id = (
         resolve_secret(pre_args.oauth_client_id) if pre_args.oauth_client_id else None
     )
@@ -5877,22 +5886,25 @@ async def auth_probe(provider, url: str) -> None:
         )
 
 
-def _handle_auth_flags(pre_args, provider) -> None:
-    """Run --auth-login/--auth-status/--auth-logout and exit; no-op without them."""
+def _handle_auth_flags(pre_args, bake_name: str | None) -> None:
+    """Run --auth-login/--auth-status/--auth-logout and exit; no-op without them.
+
+    Status and logout only touch the credential record: they resolve no
+    secret, validate no flow and build no provider. Only login builds one.
+    """
     if not (pre_args.auth_login or pre_args.auth_status or pre_args.auth_logout):
         return
-    if provider is None:
+    if not _oauth_enabled(pre_args):
         print("Error: --auth-* flags require --oauth", file=sys.stderr)
         sys.exit(1)
     from mcp2cli.auth_store import AuthError, AuthFailure, AuthStore, TokenState
 
-    url = _oauth_server_url(pre_args)
-    store = AuthStore(url)
+    url = _require_oauth_server_url(pre_args)
     if pre_args.auth_logout:
-        store.delete()
+        AuthStore(url).delete()
         print(f"logged out: {url}", file=sys.stderr)
     elif pre_args.auth_status:
-        record = store.load()
+        record = AuthStore(url).load()
         client_id = (
             resolve_secret(pre_args.oauth_client_id)
             if pre_args.oauth_client_id
@@ -5907,6 +5919,7 @@ def _handle_auth_flags(pre_args, provider) -> None:
         if state is TokenState.ABSENT:
             sys.exit(AuthFailure.LOGIN_REQUIRED.exit_code)
     else:
+        provider = _setup_oauth(pre_args, bake_name)
         try:
             anyio.run(auth_probe, provider, url)
         except BaseException as exc:
@@ -6279,8 +6292,8 @@ def _main_impl(
             file=sys.stderr,
         )
         sys.exit(1)
+    _handle_auth_flags(pre_args, bake_name)
     oauth_provider = _setup_oauth(pre_args, bake_name)
-    _handle_auth_flags(pre_args, oauth_provider)
 
     if _handle_session_operations(
         pre_args, auth_headers, env_vars, remaining, search_pattern
