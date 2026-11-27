@@ -2132,6 +2132,12 @@ class TestAuthFlags:
         assert code == 3
         assert capsys.readouterr().out == "absent\n"
 
+    def test_status_makes_no_network_call(self, monkeypatch, capsys):
+        _seed(client_id="x", tokens=_tokens(), expires_at=time.time() - 60)
+        _no_network(monkeypatch)
+        _cli(monkeypatch, "--mcp", URL, "--oauth", "--auth-status")
+        assert "network used" not in capsys.readouterr().err
+
     def test_status_valid_exits_0(self, monkeypatch, capsys):
         _seed(client_id="AgentGateway", tokens=_tokens(), expires_at=time.time() + 600)
         _no_network(monkeypatch)
