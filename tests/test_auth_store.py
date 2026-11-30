@@ -79,7 +79,8 @@ def test_delete(tmp_path):
 
 
 def test_token_state():
-    r = _record()
+    assert _record().token_state("cid", now=2000.0) is TokenState.ABSENT
+    r = _record(discovery={})
     assert r.token_state("cid", now=1999.0) is TokenState.VALID
     assert r.token_state("cid", now=2000.0) is TokenState.REFRESHABLE
     assert r.token_state("other", now=1999.0) is TokenState.ABSENT

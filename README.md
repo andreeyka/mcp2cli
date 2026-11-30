@@ -131,6 +131,10 @@ new token for each call and keep it in memory only.
 `~/.cache/mcp2cli/oauth/`, which mcp2cli no longer reads. Those files are world-readable;
 delete the directory by hand (`rm -rf ~/.cache/mcp2cli/oauth`).
 
+A stored access token from a version that did not save OAuth discovery metadata
+remains usable until it expires or the server rejects it. Run `--auth-login` once
+when prompted. Subsequent processes reuse the token endpoint established at login.
+
 #### Headless hosts — no browser on the machine running mcp2cli
 
 The default authorization-code flow starts a callback server on `127.0.0.1`, which only
