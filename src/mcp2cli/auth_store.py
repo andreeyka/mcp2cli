@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Literal, NewType
 
 import filelock
-from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
+from mcp.shared.auth import OAuthClientInformationFull, OAuthMetadata, OAuthToken, ProtectedResourceMetadata
 from pydantic import BaseModel, ValidationError
 
 from mcp2cli.fsutil import atomic_write_text
@@ -65,7 +65,14 @@ class TokenState(str, Enum):
     ABSENT = "absent"
 
 
+class OAuthDiscovery(BaseModel):
+    auth_server_url: str | None = None
+    oauth_metadata: OAuthMetadata | None = None
+    protected_resource_metadata: ProtectedResourceMetadata | None = None
+
+
 class AuthRecord(BaseModel):
+    discovery: OAuthDiscovery | None = None
     schema_version: Literal[1] = 1
     server_url: str
     client_id: str | None = None  # client the tokens were issued to
@@ -84,7 +91,7 @@ class AuthRecord(BaseModel):
             return TokenState.ABSENT
         if self.expires_at is None or now < self.expires_at:
             return TokenState.VALID
-        if tokens.refresh_token:
+        if tokens.refresh_token and self.discovery is not None:
             return TokenState.REFRESHABLE
         return TokenState.ABSENT
 

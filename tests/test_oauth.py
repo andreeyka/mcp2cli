@@ -141,6 +141,7 @@ def _seed(url=URL, **fields):
     from mcp2cli.auth_store import AuthRecord
 
     store = _store(url)
+    fields.setdefault("discovery", {})
     store.save(AuthRecord(server_url=url, **fields))
     return store
 
@@ -1314,7 +1315,7 @@ class TestManualCallbackEndToEnd:
                 payload = {
                     "issuer": "https://as.example.com",
                     "authorization_endpoint": "https://as.example.com/authorize",
-                    "token_endpoint": "https://as.example.com/token",
+                    "token_endpoint": "https://as.example.com/realm/token",
                     "registration_endpoint": "https://as.example.com/register",
                     "response_types_supported": ["code"],
                     "grant_types_supported": ["authorization_code", "refresh_token"],
@@ -1334,11 +1335,12 @@ class TestManualCallbackEndToEnd:
                     },
                     request=request,
                 )
-            elif path == "/token":
+            elif path == "/realm/token":
                 form = httpx.QueryParams(request.content.decode())
                 token_forms.append(form)
                 payload = {
                     "access_token": "TOKEN-OK",
+                    "refresh_token": "TOKEN-RT",
                     "token_type": "Bearer",
                     "expires_in": 3600,
                 }
@@ -1370,6 +1372,10 @@ class TestManualCallbackEndToEnd:
         assert record.client_id == "dcr-client"
         assert record.tokens.access_token == "TOKEN-OK"
         assert record.expires_at is not None
+        store = _store(AS_URL)
+        store.save(record.model_copy(update={"expires_at": time.time() - 1}))
+        _run_flow(_build(AS_URL), respond)
+        assert token_forms[-1]["grant_type"] == "refresh_token"
 
 
 # ---------------------------------------------------------------------------
@@ -1571,6 +1577,18 @@ class TestLockedAuthFlow:
         assert server.seen == [("resource", "Bearer AT")]
         assert not store.lock_path.exists()
         assert _bytes(store) == before
+
+    def test_old_expired_grant_requires_login_without_guessing_token_endpoint(self):
+        from mcp2cli.auth_store import AuthError, AuthFailure
+
+        store = _seed_as(expires_in=-60, discovery=None)
+        previous = _bytes(store)
+        server = _Server(resource=(401,))
+        with pytest.raises(AuthError) as error:
+            _run_flow(_build(AS_URL), server)
+        assert error.value.failure is AuthFailure.LOGIN_REQUIRED
+        assert server.seen == [("resource", None)]
+        assert _bytes(store) == previous
 
     def test_expired_token_refreshes_under_lock(self):
         _seed_as(expires_in=-60)

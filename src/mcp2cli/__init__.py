@@ -43,7 +43,7 @@ if TYPE_CHECKING:
     from mcp.client.auth.oauth2 import OAuthContext
     from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
 
-    from mcp2cli.auth_store import AuthError, AuthRecord, AuthStore, TokenState
+    from mcp2cli.auth_store import AuthError, AuthRecord, AuthStore, OAuthDiscovery, TokenState
 
 IS_WINDOWS = os.name == "nt"
 
@@ -999,6 +999,11 @@ class RecordTokenStorage:
         self.memory_only = False  # True: writes update the in-memory record only
         self._static_client = static_client
         self._record = self._read()
+        self.pending_discovery: OAuthDiscovery | None = None
+
+    @property
+    def discovery(self) -> OAuthDiscovery | None:
+        return self._record.discovery if self._record.client_id == self.client_id else None
 
     def _read(self) -> AuthRecord:
         from mcp2cli.auth_store import AuthRecord
@@ -1049,6 +1054,7 @@ class RecordTokenStorage:
             self._record.model_copy(
                 update={
                     "tokens": tokens,
+                    "discovery": self.pending_discovery or self.discovery,
                     "expires_at": expires_at,
                     "client_id": self.client_id,
                 }
@@ -1073,6 +1079,7 @@ class RecordTokenStorage:
                     "client": None,
                     "client_id": None,
                     "tokens": None,
+                    "discovery": None,
                     "expires_at": None,
                 }
             )
@@ -1315,6 +1322,26 @@ class _LockedAuthFlow:
     async def _initialize(self) -> None:
         await super()._initialize()
         self.context.token_expiry_time = self.context.storage.expires_at
+        discovery = self.context.storage.discovery
+        self.context.oauth_metadata = discovery.oauth_metadata if discovery else None
+        self.context.auth_server_url = discovery.auth_server_url if discovery else None
+        self.context.protected_resource_metadata = (
+            discovery.protected_resource_metadata if discovery else None
+        )
+
+    async def _handle_token_response(self, response):
+        from mcp2cli.auth_store import OAuthDiscovery
+
+        storage = self.context.storage
+        storage.pending_discovery = OAuthDiscovery(
+            auth_server_url=self.context.auth_server_url,
+            oauth_metadata=self.context.oauth_metadata,
+            protected_resource_metadata=self.context.protected_resource_metadata,
+        )
+        try:
+            return await super()._handle_token_response(response)
+        finally:
+            storage.pending_discovery = None
 
     async def _refresh_token(self):
         raise _RefreshNeeded
@@ -1428,7 +1455,9 @@ class _LockedAuthFlow:
                 f"(HTTP {state.refresh_unavailable}); stored credentials were "
                 "kept, retry later",
             )
-        if not state.adopted and on_disk is not None and on_disk != sent:
+        # A refresh attempt already owns the file lock, so the record
+        # cannot have been updated concurrently since that attempt.
+        if not state.refreshed and not state.adopted and on_disk is not None and on_disk != sent:
             state.adopted = True  # someone else already fixed it
             return False
         if (
@@ -1472,18 +1501,23 @@ class _LockedAuthFlow:
                         elif wants_refresh:
                             state.refreshed = True
                             state.force_refresh = False
-                            refresh_response = yield await super()._refresh_token()
-                            ok = await self._handle_refresh_response(refresh_response)
-                            # Only a user's grant can be lost; client
-                            # credentials fall back to a fresh grant.
-                            if (
-                                not ok
-                                and self.needs_user
-                                and not await self._refresh_failure_is_definitive(
-                                    refresh_response
-                                )
-                            ):
-                                state.refresh_unavailable = refresh_response.status_code
+                            if storage.discovery is None:
+                                # Older records did not bind the grant to its endpoint.
+                                # Let the SDK discover it during a fresh grant.
+                                self.context.clear_tokens()
+                            else:
+                                refresh_response = yield await super()._refresh_token()
+                                ok = await self._handle_refresh_response(refresh_response)
+                                # Only a user's grant can be lost; client
+                                # credentials fall back to a fresh grant.
+                                if (
+                                    not ok
+                                    and self.needs_user
+                                    and not await self._refresh_failure_is_definitive(
+                                        refresh_response
+                                    )
+                                ):
+                                    state.refresh_unavailable = refresh_response.status_code
                         if (
                             state.owns_change
                             and self.context.can_refresh_token()
