@@ -127,9 +127,10 @@ Without it, calls work until the access token expires; after that a user login (
 code) fails with exit code 4 and keeps its refresh token, while client credentials fetch a
 new token for each call and keep it in memory only.
 
-**Upgrading.** Each server needs one new `--auth-login`: older versions kept tokens in
-`~/.cache/mcp2cli/oauth/`, which mcp2cli no longer reads. Those files are world-readable;
-delete the directory by hand (`rm -rf ~/.cache/mcp2cli/oauth`).
+**Upgrading.** Existing records in `~/.local/state/mcp2cli/auth/` still work.
+If your previous installation stored credentials in `~/.cache/mcp2cli/oauth/`,
+run `--auth-login` once per server. This version leaves those cache files untouched
+and only reads credentials from the auth directory.
 
 A stored access token from a version that did not save OAuth discovery metadata
 remains usable until it expires or the server rejects it. Run `--auth-login` once

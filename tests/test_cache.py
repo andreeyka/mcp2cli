@@ -18,6 +18,7 @@ from pathlib import Path
 import pytest
 
 import mcp2cli
+from mcp2cli import fsutil
 from conftest import PETSTORE_SPEC
 
 
@@ -79,7 +80,7 @@ def _run_cli(*args, cache_dir=None, stdin_data=None):
         # We can't monkeypatch a subprocess, so we inject via env
         env["MCP2CLI_CACHE_DIR"] = str(cache_dir)
     return subprocess.run(
-        cmd, capture_output=True, text=True, input=stdin_data, timeout=15, env=env,
+        cmd, capture_output=True, text=True, encoding="utf-8", input=stdin_data, timeout=15, env=env,
     )
 
 
@@ -281,7 +282,6 @@ class TestCacheCorruptionResilience:
     """A damaged cache entry must cost one refetch, not every later run."""
 
     def _isolate(self, monkeypatch, tmp_path):
-        import mcp2cli
         monkeypatch.setattr(mcp2cli, "CACHE_DIR", tmp_path)
         return mcp2cli
 
@@ -423,13 +423,35 @@ class TestCacheCorruptionResilience:
         assert m.load_cached("abc", 3600) == {"good": True}
         assert [q.name for q in tmp_path.iterdir()] == ["abc.json"]
 
+    def test_entry_locked_past_the_retries_is_skipped(
+        self, monkeypatch, tmp_path
+    ):
+        """A Windows reader holding the entry keeps the previous value."""
+        m = self._isolate(monkeypatch, tmp_path)
+        m.save_cache("abc", {"good": True})
+
+        def locked(*_args, **_kwargs):
+            raise PermissionError(13, "Access is denied")
+
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(m.os, "replace", locked)
+            mp.setattr(m.time, "sleep", lambda _seconds: None)
+            m.save_cache("abc", {"replacement": True})
+            # Callers that must not lose a write (OAuth tokens) still get
+            # an error, and it is still a PermissionError.
+            with pytest.raises(PermissionError) as excinfo:
+                fsutil.atomic_write_text(tmp_path / "abc.json", "{}")
+
+        assert isinstance(excinfo.value, PermissionError)
+        assert excinfo.value.filename == str(tmp_path / "abc.json")
+        assert m.load_cached("abc", 3600) == {"good": True}
+        assert [q.name for q in tmp_path.iterdir()] == ["abc.json"]
+
 
 def test_atomic_write_text_replaces_and_is_private(tmp_path):
-    from mcp2cli.fsutil import atomic_write_text
-
     target = tmp_path / "x.json"
     target.write_text("old")
-    atomic_write_text(target, "new")
+    fsutil.atomic_write_text(target, "new")
     assert target.read_text() == "new"
     assert [p.name for p in tmp_path.iterdir()] == ["x.json"]
     if os.name == "posix":
@@ -437,8 +459,6 @@ def test_atomic_write_text_replaces_and_is_private(tmp_path):
 
 
 def test_atomic_write_text_failure_keeps_old_file(tmp_path, monkeypatch):
-    from mcp2cli import fsutil
-
     target = tmp_path / "x.json"
     target.write_text("old")
     monkeypatch.setattr(

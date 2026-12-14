@@ -9,10 +9,15 @@ from pathlib import Path
 from typing import Literal, NewType
 
 import filelock
-from mcp.shared.auth import OAuthClientInformationFull, OAuthMetadata, OAuthToken, ProtectedResourceMetadata
-from pydantic import BaseModel, ValidationError
+from mcp.shared.auth import (
+    OAuthClientInformationFull,
+    OAuthMetadata,
+    OAuthToken,
+    ProtectedResourceMetadata,
+)
+from pydantic import BaseModel
 
-from mcp2cli.fsutil import atomic_write_text
+from mcp2cli.fsutil import atomic_write_text, make_private_dir
 
 AUTH_DIR = (
     Path(os.environ["MCP2CLI_AUTH_DIR"])
@@ -114,18 +119,16 @@ class AuthStore:
         return self._lock.is_locked
 
     def _ensure_directory(self) -> None:
-        if self.directory.is_dir():
-            return
-        # mkdir's mode is masked by the umask, so pin it explicitly.
-        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        self.directory.chmod(0o700)
+        # Respect an existing read-only directory, including MCP2CLI_AUTH_DIR.
+        if not self.directory.is_dir():
+            make_private_dir(self.directory)
 
     def load(self) -> AuthRecord | None:
         try:
             return AuthRecord.model_validate_json(
                 self.record_path.read_text(encoding="utf-8")
             )
-        except (OSError, ValueError, ValidationError):
+        except (OSError, ValueError):
             return None
 
     def save(self, record: AuthRecord) -> None:
