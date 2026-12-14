@@ -70,6 +70,9 @@ Options:
   --oauth-client-id ID    OAuth client ID (supports env:/file: prefixes)
   --oauth-client-secret S OAuth client secret (supports env:/file: prefixes)
   --oauth-scope SCOPE     OAuth scope(s) to request
+  --auth-login            Log in interactively and exit
+  --auth-status           Check the stored login offline
+  --auth-logout           Delete the stored login
   --oauth-manual-callback Print the auth URL and read the redirect URL from stdin
                           (headless hosts: VPS over SSH, containers)
   --cache-key KEY         Custom cache key
@@ -125,10 +128,12 @@ mcp2cli --mcp https://mcp.example.com/sse \
   search --query "test"
 ```
 
-### OAuth authentication (MCP HTTP only)
+### OAuth authentication for MCP HTTP, OpenAPI and GraphQL
 
 ```bash
-# Authorization code + PKCE (opens browser)
+# Log in once in a terminal, then check the stored login offline
+mcp2cli --mcp https://mcp.example.com/sse --oauth --auth-login
+mcp2cli --mcp https://mcp.example.com/sse --oauth --auth-status
 mcp2cli --mcp https://mcp.example.com/sse --oauth --list
 
 # Client credentials (machine-to-machine)
@@ -140,7 +145,13 @@ mcp2cli --mcp https://mcp.example.com/sse \
 mcp2cli --mcp https://mcp.example.com/sse --oauth --oauth-scope "read write" --list
 ```
 
-Tokens are cached in `~/.cache/mcp2cli/oauth/` and refreshed automatically.
+Each server has one record in `~/.local/state/mcp2cli/auth/` (override with
+`MCP2CLI_AUTH_DIR`). Concurrent processes share the login and refresh under
+a file lock. Use `--auth-logout` to remove the stored login.
+
+`--auth-status` prints `valid`, `refreshable` or `absent`. If a non-interactive
+call exits with code 3, follow the login or retry instructions on stderr.
+Code 4 means the auth directory needs write access. For code 5, retry later.
 
 ### Transport selection (MCP HTTP only)
 

@@ -80,8 +80,61 @@ mcp2cli --graphql https://api.example.com/graphql --oauth --oauth-scope "read wr
 mcp2cli --spec ./openapi.json --base-url https://api.example.com --oauth --list
 ```
 
-Tokens are persisted in `~/.cache/mcp2cli/oauth/` so subsequent calls reuse existing tokens
-and refresh automatically when they expire.
+Credentials are stored in `~/.local/state/mcp2cli/auth/` (override with `MCP2CLI_AUTH_DIR`),
+one owner-only file per server, so subsequent calls reuse existing tokens and refresh
+automatically when they expire. Concurrent mcp2cli processes share one login and never open
+more than one browser window.
+
+#### Logging in, checking and logging out
+
+A call that needs you to log in does not open a browser by itself unless it runs in a
+terminal. Everywhere else (agents, scripts, CI) it fails fast and names the command to run:
+
+```text
+Error: login required for https://mcp.example.com/mcp. Run: mcp2cli --mcp https://mcp.example.com/mcp --oauth --auth-login
+```
+
+```bash
+mcp2cli --mcp https://mcp.example.com/mcp --oauth --auth-login    # log in now
+mcp2cli --mcp https://mcp.example.com/mcp --oauth --auth-status   # valid | refreshable | absent
+mcp2cli --mcp https://mcp.example.com/mcp --oauth --auth-logout   # delete the stored login
+```
+
+`--auth-status` makes no network call and prints no secrets; it exits 0 for `valid` and
+`refreshable` and 3 for `absent`. A client-credentials setup is never `absent`: it reports
+`valid` while a stored token lasts and `refreshable` otherwise. `--auth-login` succeeds only
+when the server accepted the login and a token is stored; a server that answers without
+asking for authorization (for example a 404 or 405 before auth) or with a 5xx exits 1 and
+stores nothing. `--auth-logout` succeeds whether or not a login was stored.
+The three flags are mutually exclusive and need `--oauth`.
+
+Exit codes for OAuth failures (any other failure exits `1` as before):
+
+| Code | Meaning |
+| --- | --- |
+| 1 | `--auth-login` did not complete (`login for URL did not complete: ...`): the server still answered 401, never asked for authorization, or failed with a 5xx. Check the server URL and the `--oauth-*` options; after a 5xx, retry later. |
+| 3 | Login required: run the command named in the message (`--auth-login`). Also used when another mcp2cli process holds the login lock for the whole wait: `another mcp2cli process is holding the login for URL; retry, or run: ...`. |
+| 4 | The auth directory is not writable: allow writes to it (see the sandbox note below). |
+| 5 | The token endpoint failed temporarily. Stored credentials were kept; retry later. |
+
+Wrappers can set `MCP2CLI_COMMAND` to the name they were invoked as (for example `mcp-jira`);
+the login hint then reads `mcp-jira --auth-login`. A baked tool's hint is
+`mcp2cli @name --auth-login`. A literal `--oauth-client-secret` is never echoed in a hint.
+
+**Sandboxes.** Refreshing a token and logging in write to the auth directory, so a sandboxed
+agent needs write access to `~/.local/state/mcp2cli/auth/` (or your `MCP2CLI_AUTH_DIR`).
+Without it, calls work until the access token expires; after that a user login (authorization
+code) fails with exit code 4 and keeps its refresh token, while client credentials fetch a
+new token for each call and keep it in memory only.
+
+**Upgrading.** Existing records in `~/.local/state/mcp2cli/auth/` still work.
+If your previous installation stored credentials in `~/.cache/mcp2cli/oauth/`,
+run `--auth-login` once per server. This version leaves those cache files untouched
+and only reads credentials from the auth directory.
+
+A stored access token from a version that did not save OAuth discovery metadata
+remains usable until it expires or the server rejects it. Run `--auth-login` once
+when prompted. Subsequent processes reuse the token endpoint established at login.
 
 #### Headless hosts — no browser on the machine running mcp2cli
 
@@ -426,6 +479,9 @@ Options:
   --oauth-scope SCOPE     OAuth scope(s) to request
   --oauth-manual-callback Print the auth URL and read the redirect from stdin
                           (for hosts with no reachable browser)
+  --auth-login            Log in now (needs --oauth), then exit
+  --auth-status           Print valid|refreshable|absent, no network (exit 3 if absent)
+  --auth-logout           Delete the stored login, then exit
   --cache-key KEY         Custom cache key
   --cache-ttl SECONDS     Cache TTL (default: 3600)
   --refresh               Bypass cache

@@ -7,6 +7,7 @@ local files are never cached.
 
 import json
 import os
+import stat
 import subprocess
 import sys
 import threading
@@ -16,6 +17,8 @@ from pathlib import Path
 
 import pytest
 
+import mcp2cli
+from mcp2cli import fsutil
 from conftest import PETSTORE_SPEC
 
 
@@ -279,7 +282,6 @@ class TestCacheCorruptionResilience:
     """A damaged cache entry must cost one refetch, not every later run."""
 
     def _isolate(self, monkeypatch, tmp_path):
-        import mcp2cli
         monkeypatch.setattr(mcp2cli, "CACHE_DIR", tmp_path)
         return mcp2cli
 
@@ -412,23 +414,14 @@ class TestCacheCorruptionResilience:
 
         with pytest.MonkeyPatch.context() as mp:
             mp.setattr(m.os, "replace", boom)
-            with pytest.raises(type(failure)):
-                m.save_cache("abc", {"replacement": True})
+            if isinstance(failure, OSError):
+                m.save_cache("abc", {"replacement": True})  # best-effort
+            else:
+                with pytest.raises(type(failure)):
+                    m.save_cache("abc", {"replacement": True})
 
         assert m.load_cached("abc", 3600) == {"good": True}
         assert [q.name for q in tmp_path.iterdir()] == ["abc.json"]
-
-    def test_unwritable_cache_dir_is_reported(self, monkeypatch, tmp_path):
-        """Only a locked entry is swallowed; a cache dir that refuses new
-        files is a real problem the user has to see."""
-        m = self._isolate(monkeypatch, tmp_path)
-
-        def denied(*_args, **_kwargs):
-            raise PermissionError(13, "Permission denied")
-
-        monkeypatch.setattr(m.tempfile, "mkstemp", denied)
-        with pytest.raises(PermissionError):
-            m.save_cache("abc", {"hello": "world"})
 
     def test_entry_locked_past_the_retries_is_skipped(
         self, monkeypatch, tmp_path
@@ -446,10 +439,44 @@ class TestCacheCorruptionResilience:
             m.save_cache("abc", {"replacement": True})
             # Callers that must not lose a write (OAuth tokens) still get
             # an error, and it is still a PermissionError.
-            with pytest.raises(m._ReplaceBlockedError) as excinfo:
-                m._write_private_file(tmp_path / "abc.json", "{}")
+            with pytest.raises(PermissionError) as excinfo:
+                fsutil.atomic_write_text(tmp_path / "abc.json", "{}")
 
         assert isinstance(excinfo.value, PermissionError)
         assert excinfo.value.filename == str(tmp_path / "abc.json")
         assert m.load_cached("abc", 3600) == {"good": True}
         assert [q.name for q in tmp_path.iterdir()] == ["abc.json"]
+
+
+def test_atomic_write_text_replaces_and_is_private(tmp_path):
+    target = tmp_path / "x.json"
+    target.write_text("old")
+    fsutil.atomic_write_text(target, "new")
+    assert target.read_text() == "new"
+    assert [p.name for p in tmp_path.iterdir()] == ["x.json"]
+    if os.name == "posix":
+        assert stat.S_IMODE(target.stat().st_mode) == 0o600
+
+
+def test_atomic_write_text_failure_keeps_old_file(tmp_path, monkeypatch):
+    target = tmp_path / "x.json"
+    target.write_text("old")
+    monkeypatch.setattr(
+        fsutil.os, "replace", lambda *a: (_ for _ in ()).throw(OSError("boom"))
+    )
+    with pytest.raises(OSError):
+        fsutil.atomic_write_text(target, "new")
+    assert target.read_text() == "old"
+    assert [p.name for p in tmp_path.iterdir()] == ["x.json"]
+
+
+@pytest.mark.skipif(
+    os.name != "posix" or os.geteuid() == 0, reason="needs POSIX permissions"
+)
+def test_save_cache_on_readonly_dir_does_not_raise(tmp_path, monkeypatch):
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    cache.chmod(0o500)
+    monkeypatch.setattr(mcp2cli, "CACHE_DIR", cache)
+    mcp2cli.save_cache("k", {"a": 1})
+    assert mcp2cli.load_cached("k", 3600) is None

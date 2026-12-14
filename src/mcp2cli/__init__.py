@@ -8,6 +8,7 @@ __version__ = _pkg_version("mcp2cli")
 
 import argparse
 import copy
+import errno
 import hashlib
 import hmac
 import json
@@ -22,7 +23,6 @@ import signal
 import socket
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import webbrowser
@@ -30,12 +30,21 @@ from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
+from typing import TYPE_CHECKING, NoReturn
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from datetime import datetime, timezone
 
 import anyio
 import httpx
+
+from mcp2cli.fsutil import atomic_write_text, make_private_dir
+
+if TYPE_CHECKING:
+    from mcp.client.auth.oauth2 import OAuthContext
+    from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
+
+    from mcp2cli.auth_store import AuthError, AuthRecord, AuthStore, OAuthDiscovery, TokenState
 
 IS_WINDOWS = os.name == "nt"
 
@@ -817,7 +826,7 @@ def _http_request(method: str, url, *, timeout: float, oauth_provider=None, **kw
                 method, str(url), timeout=timeout, follow_redirects=False, **kwargs,
             )
 
-    return anyio.run(request)
+    return _run_clean(request, "OAuth HTTP request failed")
 
 
 def _handle_http_error(resp) -> None:
@@ -881,92 +890,14 @@ def load_cached(key: str, ttl: int) -> dict | None:
             return None
 
 
-class _ReplaceBlockedError(PermissionError):
-    """os.replace() onto ``filename`` was still refused after the retries.
-
-    On Windows this is a concurrent reader holding the file open. It is a
-    PermissionError, so callers that cannot afford to lose a write still
-    fail, while save_cache() can skip exactly this case and nothing else.
-    """
-
-
-def _write_private_file(path: Path, text: str) -> None:
-    """Atomically replace ``path`` with ``text``, readable by the owner only.
-
-    A plain write_text() is not atomic: an interrupt, a full disk or two
-    concurrent mcp2cli runs can leave a half-written file behind. Write to a
-    freshly created temp file in the same directory, then os.replace() it
-    into place -- readers only ever observe the old file or the new one.
-
-    The temp file comes from tempfile.mkstemp(), so every writer gets storage
-    of its own. A pid-derived name does not: two threads of one process share
-    it, and each open() truncates whatever the other has written so far, so
-    the file that gets replaced into place is a splice of both payloads.
-    mkstemp() also creates the file 0600 whatever the umask, so secrets
-    (OAuth tokens, client secrets, session tokens) are never readable by
-    other accounts, not even briefly. Windows ignores the mode.
-
-    Windows refuses to replace a file that another process holds open for
-    reading, so a concurrent reader turns the swap into PermissionError.
-    Readers only hold the file for one read, so the swap is retried briefly
-    before _ReplaceBlockedError is raised.
-
-    Any failure -- including Ctrl-C -- removes the temp file and leaves the
-    file already on disk untouched.
-    """
-    fd, tmp = tempfile.mkstemp(
-        dir=str(path.parent), prefix=f"{path.name}.", suffix=".tmp"
-    )
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(text)
-            fh.flush()
-            os.fsync(fh.fileno())
-        for attempt in range(6):
-            try:
-                os.replace(tmp, path)
-                return
-            except PermissionError as exc:
-                if attempt == 5:
-                    raise _ReplaceBlockedError(
-                        exc.errno, exc.strerror, str(path)
-                    ) from exc
-                time.sleep(0.01)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
-
-
-def _make_private_dir(path: Path) -> None:
-    """Create ``path`` (with parents) and restrict it to the owner.
-
-    mkdir(mode=0o700) is masked by the umask and leaves an existing
-    directory alone, so the mode is set explicitly -- which also tightens a
-    directory an older version created world-readable. Windows has no POSIX
-    modes to set.
-    """
-    path.mkdir(parents=True, exist_ok=True)
-    if not IS_WINDOWS:
-        with suppress(OSError):
-            os.chmod(path, 0o700)
-
-
 def save_cache(key: str, data: dict):
-    """Write a cache entry atomically (see _write_private_file).
-
-    Serialisation happens first, so an unserialisable payload cannot destroy
-    the entry already on disk.
-    """
-    CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps(data)
-    # If a Windows reader keeps the entry locked past the retries, the
-    # previous value is still valid, and the cache is an optimisation, not a
-    # correctness requirement.
-    with suppress(_ReplaceBlockedError):
-        _write_private_file(CACHE_DIR / f"{key}.json", payload)
+    """Write a cache entry atomically. The cache is an optimisation, so any
+    filesystem failure is swallowed and the previous entry stays valid."""
+    try:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(CACHE_DIR / f"{key}.json", json.dumps(data))
+    except OSError:
+        return
 
 
 # ---------------------------------------------------------------------------
@@ -985,9 +916,12 @@ def _load_usage() -> dict:
 
 
 def _save_usage(data: dict) -> None:
-    """Write usage data. Last-write-wins -- no file locking."""
-    CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    USAGE_FILE.write_text(json.dumps(data, indent=2))
+    """Write usage data best-effort. Last-write-wins -- no file locking."""
+    try:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(USAGE_FILE, json.dumps(data, indent=2))
+    except OSError:
+        return
 
 
 def record_usage(source_hash: str, tool_name: str) -> None:
@@ -1061,191 +995,152 @@ def _resolve_sort_mode(explicit_sort: str | None, source_hash: str) -> str:
 # OAuth support
 # ---------------------------------------------------------------------------
 
-OAUTH_DIR = CACHE_DIR / "oauth"
+_PLACEHOLDER_REDIRECT_URI = "http://127.0.0.1/callback"
 
 
-class FileTokenStorage:
-    """File-based token storage for OAuth tokens and client info.
+class RecordTokenStorage:
+    """The SDK's ``TokenStorage`` over one :class:`AuthRecord` per server.
 
-    Persists an absolute ``expires_at`` timestamp alongside ``tokens.json``
-    (in ``tokens_meta.json``) so that on a fresh process the SDK can tell an
-    access token has expired and trigger a refresh, rather than blindly
-    re-sending the stale Bearer and falling through to a full re-auth that
-    reuses a possibly-forgotten DCR client_id (issue #50).
-
-    Also persists the authorization-server discovery that issued the tokens
-    (in ``discovery.json``). The SDK discovers it only on a 401, yet refreshes
-    an expired token before the first request; without it a fresh process
-    sends the refresh to ``<mcp-origin>/token``, which is wrong whenever the
-    authorization server lives on another origin.
-
-    Everything here is a credential -- refresh tokens may be offline tokens
-    with no expiry, and client.json may hold a client_secret -- so the
-    directories are 0700 and every file is written with _write_private_file.
+    The static client's secret stays in memory. The record holds a dynamically
+    registered client, the tokens, the client they were issued to, and their
+    absolute expiry, which the SDK's own ``OAuthToken`` cannot carry across
+    processes (issues #50 and #57).
     """
 
-    def __init__(self, server_url: str):
-        key = hashlib.sha256(server_url.encode()).hexdigest()[:16]
-        self._dir = OAUTH_DIR / key
-        _make_private_dir(OAUTH_DIR)
-        _make_private_dir(self._dir)
-        if not IS_WINDOWS:
-            # Older versions wrote these files with the default umask (0644).
-            for path in self._dir.iterdir():
-                with suppress(OSError):
-                    os.chmod(path, 0o600)
-        self._tokens_path = self._dir / "tokens.json"
-        self._tokens_meta_path = self._dir / "tokens_meta.json"
-        self._client_path = self._dir / "client.json"
-        self._discovery_path = self._dir / "discovery.json"
+    def __init__(
+        self, store: AuthStore, static_client: OAuthClientInformationFull | None
+    ) -> None:
+        self.store = store
+        self.memory_only = False  # True: writes update the in-memory record only
+        self._static_client = static_client
+        self._record = self._read()
+        self.pending_discovery: OAuthDiscovery | None = None
 
-    async def get_tokens(self):
-        from mcp.shared.auth import OAuthToken
+    @property
+    def discovery(self) -> OAuthDiscovery | None:
+        return self._record.discovery if self._record.client_id == self.client_id else None
 
-        if not self._tokens_path.exists():
-            return None
-        try:
-            data = json.loads(self._tokens_path.read_text())
-            return OAuthToken(**data)
-        except Exception:
-            return None
+    def _read(self) -> AuthRecord:
+        from mcp2cli.auth_store import AuthRecord
 
-    async def set_tokens(self, tokens) -> None:
-        _write_private_file(self._tokens_path, tokens.model_dump_json())
-        # Persist an absolute expiry timestamp so we can detect on a
-        # later process start that the access token has expired.
-        if tokens.expires_in is not None:
+        return self.store.load() or AuthRecord(server_url=self.store.server_url)
+
+    def _commit(self, record: AuthRecord) -> None:
+        if not self.memory_only:
             try:
-                meta = {"expires_at": time.time() + float(tokens.expires_in)}
-                _write_private_file(self._tokens_meta_path, json.dumps(meta))
-            except Exception:
-                pass
-        else:
-            # No expiry info; drop any stale meta sidecar.
-            try:
-                self._tokens_meta_path.unlink()
-            except FileNotFoundError:
-                pass
+                self.store.save(record)
+            except OSError as exc:
+                raise _store_not_writable(self.store) from exc
+        self._record = record
 
-    def get_expires_at(self) -> float | None:
-        """Return the absolute expiry timestamp persisted alongside tokens.
+    def reload(self) -> None:
+        """Re-read the record from disk; in memory-only mode keep the record."""
+        if not self.memory_only:
+            self._record = self._read()
 
-        Returns None when no sidecar exists (older caches or tokens without
-        an ``expires_in`` value).
-        """
-        if not self._tokens_meta_path.exists():
+    @property
+    def client_id(self) -> str | None:
+        """The static client's id, else the registered client's id."""
+        if self._static_client is not None:
+            return self._static_client.client_id
+        if self._record.client is not None:
+            return self._record.client.client_id
+        return None
+
+    @property
+    def expires_at(self) -> float | None:
+        if self._record.tokens_for(self.client_id) is None:
             return None
-        try:
-            data = json.loads(self._tokens_meta_path.read_text())
-            value = data.get("expires_at")
-            return float(value) if value is not None else None
-        except Exception:
+        return self._record.expires_at
+
+    @property
+    def registered_redirect_uri(self) -> str | None:
+        """First redirect URI of the record's registered client (issue #54)."""
+        client = self._record.client
+        if client is None or not client.redirect_uris:
             return None
+        return str(client.redirect_uris[0])
 
-    def clear_tokens(self) -> None:
-        """Remove persisted tokens, their expiry sidecar and the discovery
-        that issued them."""
-        for path in (self._tokens_path, self._tokens_meta_path, self._discovery_path):
-            try:
-                path.unlink()
-            except FileNotFoundError:
-                pass
+    async def get_tokens(self) -> OAuthToken | None:
+        return self._record.tokens_for(self.client_id)
 
-    def clear_client_info(self) -> None:
-        """Remove persisted DCR client info so a fresh registration runs."""
-        try:
-            self._client_path.unlink()
-        except FileNotFoundError:
-            pass
-
-    async def get_client_info(self):
-        from mcp.shared.auth import OAuthClientInformationFull
-
-        if not self._client_path.exists():
-            return None
-        try:
-            data = json.loads(self._client_path.read_text())
-            return OAuthClientInformationFull(**data)
-        except Exception:
-            return None
-
-    async def set_client_info(self, client_info) -> None:
-        self.write_client_info(client_info)
-
-    def write_client_info(self, client_info) -> None:
-        """Persist client info synchronously (pre-seeding needs no event loop)."""
-        _write_private_file(self._client_path, client_info.model_dump_json())
-
-    def set_discovery(self, context) -> None:
-        """Persist the discovered authorization-server state of ``context``.
-
-        Nothing is written when discovery found no authorization-server
-        metadata: the SDK's own fallback then applies on the next run too.
-        """
-        if context.oauth_metadata is None:
-            return
-        prm = context.protected_resource_metadata
-        data = {
-            "auth_server_url": context.auth_server_url,
-            "oauth_metadata": context.oauth_metadata.model_dump(
-                mode="json", exclude_none=True
-            ),
-            "protected_resource_metadata": (
-                prm.model_dump(mode="json", exclude_none=True) if prm else None
-            ),
-        }
-        _write_private_file(self._discovery_path, json.dumps(data))
-
-    def restore_discovery(self, context) -> None:
-        """Load persisted discovery into ``context``; a missing or corrupt
-        file leaves it untouched, and the next 401 rediscovers."""
-        from mcp.shared.auth import OAuthMetadata, ProtectedResourceMetadata
-
-        if not self._discovery_path.exists():
-            return
-        try:
-            data = json.loads(self._discovery_path.read_text())
-            oauth_metadata = OAuthMetadata.model_validate(data["oauth_metadata"])
-            prm_data = data.get("protected_resource_metadata")
-            prm = (
-                ProtectedResourceMetadata.model_validate(prm_data)
-                if prm_data
-                else None
+    async def set_tokens(self, tokens: OAuthToken) -> None:
+        # _handle_token_response supplies discovery for each new grant.
+        # Only a refresh may keep the old refresh token (RFC 6749 §6). Fill it
+        # in on the SDK's current token before publishing the single record.
+        if self.pending_discovery is None and tokens.refresh_token is None:
+            previous = self._record.tokens_for(self.client_id)
+            if previous is not None:
+                tokens.refresh_token = previous.refresh_token
+        expires_at = (
+            None if tokens.expires_in is None else time.time() + tokens.expires_in
+        )
+        self._commit(
+            self._record.model_copy(
+                update={
+                    "tokens": tokens,
+                    "discovery": self.pending_discovery or self.discovery,
+                    "expires_at": expires_at,
+                    "client_id": self.client_id,
+                }
             )
-        except Exception:
+        )
+
+    async def get_client_info(self) -> OAuthClientInformationFull | None:
+        if self._static_client is not None:
+            return self._static_client
+        return self._record.client
+
+    async def set_client_info(self, client_info: OAuthClientInformationFull) -> None:
+        if self._static_client is not None:
             return
-        context.oauth_metadata = oauth_metadata
-        context.protected_resource_metadata = prm
-        context.auth_server_url = data.get("auth_server_url")
+        self._commit(self._record.model_copy(update={"client": client_info}))
+
+    def clear_grant(self) -> None:
+        """Drop the tokens and the dynamically registered client."""
+        self._commit(
+            self._record.model_copy(
+                update={
+                    "client": None,
+                    "client_id": None,
+                    "tokens": None,
+                    "discovery": None,
+                    "expires_at": None,
+                }
+            )
+        )
+
+    def set_static_client(self, client: OAuthClientInformationFull) -> None:
+        self._static_client = client
+
+    def token_state(self) -> TokenState:
+        """State of the tokens issued to the client in use, as of now."""
+        return self._record.token_state(self.client_id, time.time())
 
 
 class _CallbackHandler(BaseHTTPRequestHandler):
     """HTTP handler that captures the OAuth authorization code callback."""
 
-    auth_code: str | None = None
-    state: str | None = None
-    iss: str | None = None
-    error: str | None = None
-    done = threading.Event()
+    server: _CallbackHTTPServer
 
     def do_GET(self):
         parsed = urlparse(self.path)
         params = parse_qs(parsed.query)
 
         if "error" in params:
-            _CallbackHandler.error = params["error"][0]
+            self.server.error = params["error"][0]
         elif "code" in params:
-            _CallbackHandler.auth_code = params["code"][0]
-            _CallbackHandler.state = params.get("state", [None])[0]
+            self.server.auth_code = params["code"][0]
+            self.server.state = params.get("state", [None])[0]
             # RFC 9207: an absent issuer must stay absent -- the SDK only
             # rejects a missing ``iss`` when the server advertised it, and an
             # empty ``iss=`` would instead fail as a mismatch.
-            _CallbackHandler.iss = params.get("iss", [None])[0] or None
+            self.server.iss = params.get("iss", [None])[0] or None
 
         self.send_response(200)
         self.send_header("Content-Type", "text/html")
         self.end_headers()
-        if _CallbackHandler.error:
+        if self.server.error:
             self.wfile.write(
                 b"<h1>Authorization failed</h1><p>You can close this tab.</p>"
             )
@@ -1253,7 +1148,7 @@ class _CallbackHandler(BaseHTTPRequestHandler):
             self.wfile.write(
                 b"<h1>Authorization successful</h1><p>You can close this tab.</p>"
             )
-        _CallbackHandler.done.set()
+        self.server.done.set()
 
     def log_message(self, format, *args):
         pass  # Suppress request logging
@@ -1283,11 +1178,17 @@ class _CallbackHTTPServer(HTTPServer):
     ``handle_request`` runs waits in the backlog instead of being refused.
     """
 
+    auth_code: str | None = None
+    state: str | None = None
+    iss: str | None = None
+    error: str | None = None
+
     # HTTPServer's SO_REUSEADDR means different things per platform, so
     # server_bind picks the option itself.
     allow_reuse_address = False
 
     def __init__(self, host: str, port: int) -> None:
+        self.done = threading.Event()
         self.address_family = socket.AF_INET6 if host == "::1" else socket.AF_INET
         super().__init__((host, port), _CallbackHandler)
 
@@ -1371,48 +1272,364 @@ def _prompt_oauth_callback(attempts: int = 3) -> tuple[str, str, str | None]:
             print(f"{exc} ({remaining} attempt(s) left)", file=sys.stderr)
 
 
-def _get_cached_redirect_uri(storage: "FileTokenStorage") -> str | None:
-    """Return the cached client's redirect_uri, if any.
+# Binding a port another socket holds; any other bind error is not "busy".
+_ADDR_IN_USE = {errno.EADDRINUSE}
+if sys.platform == "win32":
+    _ADDR_IN_USE.add(errno.WSAEADDRINUSE)
 
-    Reads client.json from disk without async. Returns None when
-    no cached client exists or the redirect_uri cannot be parsed.
 
-    Used by build_oauth_provider to reuse the registered redirect
-    port from a prior DCR run (issue #54).
-    """
-    if not storage._client_path.exists():
-        return None
+def _store_not_writable(store: AuthStore) -> AuthError:
+    from mcp2cli.auth_store import AuthError, AuthFailure
+
+    return AuthError(
+        AuthFailure.STORE_NOT_WRITABLE,
+        f"cannot write OAuth credentials to {store.directory}; allow writes "
+        "to it or set MCP2CLI_AUTH_DIR. Stored credentials were left untouched.",
+    )
+
+
+def _lock_busy(server_url: str, login_hint: str) -> AuthError:
+    from mcp2cli.auth_store import AuthError, AuthFailure
+
+    return AuthError(
+        AuthFailure.LOGIN_REQUIRED,
+        f"another mcp2cli process is holding the login for {server_url}; "
+        f"retry, or run: {login_hint}",
+    )
+
+
+def _acquire_store(store: AuthStore, timeout: float, login_hint: str) -> None:
+    """Take the store's lock, mapping its failures to the CLI's auth errors."""
+    from mcp2cli.auth_store import LockBusy
+
     try:
-        data = json.loads(storage._client_path.read_text())
-        uris = data.get("redirect_uris") or []
-        if uris:
-            return uris[0]
-    except Exception:
-        pass
-    return None
+        store.acquire(timeout)
+    except LockBusy as exc:
+        raise _lock_busy(exc.server_url, login_hint) from None
+    except OSError as exc:
+        raise _store_not_writable(store) from exc
 
 
-def _restore_token_expiry_from_sidecar(context) -> None:
-    """Recompute ``token_expiry_time`` from the persisted ``expires_at`` sidecar.
+LOCK_WAIT_NONINTERACTIVE = 30.0
+LOCK_WAIT_INTERACTIVE = 330.0  # covers the 300 s wait for the browser callback
 
-    The upstream SDK's ``_initialize`` reloads ``current_tokens`` from disk but
-    never restores ``token_expiry_time`` — the persisted ``OAuthToken`` only
-    carries the relative ``expires_in``. Without this, ``is_token_valid()``
-    treats an already-expired access token as valid on a fresh process and
-    sends a stale Bearer, wasting a 401 round-trip before re-auth (issues #50
-    and #57). Shared by the authorization-code and client-credentials
-    providers.
+
+@dataclass
+class _FlowState:
+    """What one auth flow has done. One provider runs several flows at once
+    (the transport sends requests concurrently), so this is never shared."""
+
+    owns_change: bool = False  # holds the provider's change lock
+    holds_file_lock: bool = False  # acquired the store's lock itself
+    adopted: bool = False  # re-ran once with a record another process wrote
+    refreshed: bool = False  # spent its one refresh
+    force_refresh: bool = False  # refresh although the token looks valid
+    refresh_unavailable: int | None = None  # status of a transient refresh failure
+
+
+class _RefreshNeeded(Exception):
+    """The SDK tried to refresh by itself; refreshes run only under the lock."""
+
+
+class _LockedAuthFlow:
+    """Auth flow shared by both OAuth providers: change credentials only under
+    the store's cross-process lock, and fail fast when the user must act.
+
+    A valid token is sent without taking the lock or writing anything. A
+    flow that must change the record (refresh, login, scope step-up) first
+    takes the provider's change lock, then the store's file lock, and keeps
+    both until it ends; it then re-reads the record, so a token another
+    process or flow refreshed meanwhile is adopted instead of burning the
+    rotated refresh token. The mixin performs every refresh itself; the
+    SDK's own refresh entry point refuses, so no refresh runs unlocked.
+
+    Locks are taken in one order: change lock, file lock, the SDK's
+    ``context.lock``. A flow whose SDK generator holds ``context.lock`` only
+    tries the change lock without waiting; if it is busy, the generator is
+    closed first and the request is sent again once the lock is free.
     """
-    storage = context.storage
-    if isinstance(storage, FileTokenStorage) and context.current_tokens:
-        expires_at = storage.get_expires_at()
-        if expires_at is not None:
-            context.token_expiry_time = expires_at
+
+    needs_user: bool  # True: a login needs the user (authorization code)
+    context: OAuthContext
+    _listener: _CallbackHTTPServer | None = None
+    _change_owner: _FlowState | None = None
+
+    def __init__(self, *args, interactive: bool, login_hint: str, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.interactive = interactive
+        self.login_hint = login_hint
+        self._change_lock = anyio.Lock()
+
+    async def _initialize(self) -> None:
+        await super()._initialize()
+        self.context.token_expiry_time = self.context.storage.expires_at
+        discovery = self.context.storage.discovery
+        self.context.oauth_metadata = discovery.oauth_metadata if discovery else None
+        self.context.auth_server_url = discovery.auth_server_url if discovery else None
+        self.context.protected_resource_metadata = (
+            discovery.protected_resource_metadata if discovery else None
+        )
+
+    async def _handle_token_response(self, response):
+        from mcp2cli.auth_store import OAuthDiscovery
+
+        storage = self.context.storage
+        storage.pending_discovery = OAuthDiscovery(
+            auth_server_url=self.context.auth_server_url,
+            oauth_metadata=self.context.oauth_metadata,
+            protected_resource_metadata=self.context.protected_resource_metadata,
+        )
+        try:
+            return await super()._handle_token_response(response)
+        finally:
+            storage.pending_discovery = None
+
+    async def _refresh_token(self):
+        raise _RefreshNeeded
+
+    @staticmethod
+    async def _refresh_failure_is_definitive(response) -> bool:
+        """Return True only when a failed refresh means the stored client
+        or grant is genuinely dead and must be discarded to recover.
+
+        Distinguishes a definitive ``invalid_client`` / ``invalid_grant``
+        rejection (RFC 6749 §5.2) from a transient transport/server error.
+        Returns False — i.e. "keep the stored state" — for a 5xx, a
+        malformed body, or any other failure a later retry might survive
+        (issue #59).
+        """
+        status = getattr(response, "status_code", None)
+        # Per RFC 6749 §5.2 a 401 from the token endpoint means client
+        # authentication failed (invalid_client) even when the body
+        # carries no machine-readable error code — definitive.
+        if status == 401:
+            return True
+        # Anything that isn't an OAuth 400/401 error response (notably a
+        # 5xx) is transient: keep the record so the next run can retry.
+        if status != 400:
+            return False
+        try:
+            error = json.loads(await response.aread()).get("error")
+        except Exception:
+            # Unparseable body on a 400 — be conservative and preserve.
+            return False
+        return error in ("invalid_client", "invalid_grant", "unauthorized_client")
+
+    def _login_required(self) -> AuthError:
+        from mcp2cli.auth_store import AuthError, AuthFailure
+
+        return AuthError(
+            AuthFailure.LOGIN_REQUIRED,
+            f"login required for {self.context.server_url}. Run: {self.login_hint}",
+        )
+
+    async def _begin_change(self, state: _FlowState, *, wait: bool) -> bool:
+        """Take the change lock, then the store's lock, for this flow.
+
+        Returns False only when ``wait`` is False and another flow holds
+        the change lock. Both locks are kept until ``_end_change``.
+        """
+        if state.owns_change:
+            return True
+        if wait:
+            await self._change_lock.acquire()
+        else:
+            try:
+                self._change_lock.acquire_nowait()
+            except anyio.WouldBlock:
+                return False
+        state.owns_change = True
+        self._change_owner = state
+        storage = self.context.storage
+        store = storage.store
+        if storage.memory_only:
+            return True
+        if not store.is_writable():
+            if not self.needs_user:
+                storage.memory_only = True
+                return True
+            raise _store_not_writable(store)
+        if not store.holds_lock:
+            timeout = LOCK_WAIT_INTERACTIVE if self.interactive else LOCK_WAIT_NONINTERACTIVE
+            await anyio.to_thread.run_sync(
+                _acquire_store, store, timeout, self.login_hint
+            )
+            state.holds_file_lock = True
+        return True
+
+    def _end_change(self, state: _FlowState) -> None:
+        if not state.owns_change:
+            return
+        # Only the owner logs in, so only the owner's listener is open.
+        self._close_listener()
+        if state.holds_file_lock:
+            self.context.storage.store.release()
+            state.holds_file_lock = False
+        state.owns_change = False
+        self._change_owner = None
+        self._change_lock.release()
+
+    async def _settle_challenge(
+        self, state: _FlowState, sent: OAuthToken | None, step_up: bool
+    ) -> bool:
+        """Decide what a 401 (or a 403 scope step-up) on the resource means.
+
+        The caller owns the change. Returns True to hand the response to the
+        SDK (login, step-up, client-credentials grant), False to re-run the
+        flow with the record as it now is on disk.
+        """
+        from mcp2cli.auth_store import AuthError, AuthFailure
+
+        storage = self.context.storage
+        storage.reload()
+        on_disk = await storage.get_tokens()
+        if step_up:
+            if self.needs_user and self.interactive:
+                await self._prepare_login()
+            return True
+        if state.refresh_unavailable is not None:
+            # Our own refresh failed temporarily under the lock: the record
+            # is still good, and neither a retry now nor a login would help.
+            raise AuthError(
+                AuthFailure.REFRESH_UNAVAILABLE,
+                f"token refresh for {self.context.server_url} failed temporarily "
+                f"(HTTP {state.refresh_unavailable}); stored credentials were "
+                "kept, retry later",
+            )
+        # A refresh attempt already owns the file lock, so the record
+        # cannot have been updated concurrently since that attempt.
+        if not state.refreshed and not state.adopted and on_disk is not None and on_disk != sent:
+            state.adopted = True  # someone else already fixed it
+            return False
+        if (
+            not state.refreshed
+            and on_disk is not None
+            and on_disk.refresh_token
+            # What ``can_refresh_token()`` will see once the flow re-reads
+            # the record: without a client a forced refresh never runs.
+            and await storage.get_client_info() is not None
+        ):
+            state.force_refresh = True  # one refresh attempt
+            return False
+        if self.needs_user and not self.interactive:
+            raise self._login_required()
+        if self.needs_user:
+            await self._prepare_login()
+        return True
+
+    async def async_auth_flow(self, request):
+        from mcp.client.auth.utils import extract_field_from_www_auth
+
+        storage = self.context.storage
+        state = _FlowState()
+        try:
+            while True:
+                must_wait = needs_lock = False
+                async with self.context.lock:
+                    if self._change_owner not in (None, state):
+                        # Another flow is changing the record: wait for it.
+                        must_wait = True
+                    else:
+                        storage.reload()
+                        await self._initialize()
+                        wants_refresh = (
+                            self.context.can_refresh_token()
+                            and not state.refreshed
+                            and (state.force_refresh or not self.context.is_token_valid())
+                        )
+                        if wants_refresh and not state.owns_change:
+                            needs_lock = True
+                        elif wants_refresh:
+                            state.refreshed = True
+                            state.force_refresh = False
+                            if storage.discovery is None:
+                                # Older records did not bind the grant to its endpoint.
+                                # Let the SDK discover it during a fresh grant.
+                                self.context.clear_tokens()
+                            else:
+                                refresh_response = yield await super()._refresh_token()
+                                ok = await self._handle_refresh_response(refresh_response)
+                                # Only a user's grant can be lost; client
+                                # credentials fall back to a fresh grant.
+                                if (
+                                    not ok
+                                    and self.needs_user
+                                    and not await self._refresh_failure_is_definitive(
+                                        refresh_response
+                                    )
+                                ):
+                                    state.refresh_unavailable = refresh_response.status_code
+                        if (
+                            state.owns_change
+                            and self.context.can_refresh_token()
+                            and not self.context.is_token_valid()
+                        ):
+                            # This flow has spent its refresh; the SDK sends
+                            # what there is instead of refreshing again.
+                            self.context.token_expiry_time = None
+                if must_wait:
+                    async with self._change_lock:
+                        pass
+                    continue
+                if needs_lock:
+                    await self._begin_change(state, wait=True)
+                    continue  # re-read: another process or flow may have refreshed
+                restart = answered = False
+                gen = super().async_auth_flow(request)
+                try:
+                    outgoing = await gen.__anext__()
+                    while True:
+                        sent = self.context.current_tokens
+                        response = yield outgoing
+                        # Only the first answer to the resource request: the
+                        # SDK's retry after a login is the caller's result.
+                        if outgoing is request and not answered:
+                            answered = True
+                            step_up = (
+                                response.status_code == 403
+                                and extract_field_from_www_auth(response, "error")
+                                == "insufficient_scope"
+                            )
+                            if response.status_code == 401 or step_up:
+                                restart = not (
+                                    await self._begin_change(state, wait=False)
+                                    and await self._settle_challenge(state, sent, step_up)
+                                )
+                        if restart:
+                            break
+                        outgoing = await gen.asend(response)
+                except _RefreshNeeded:
+                    restart = True  # the token expired after the check above
+                except StopAsyncIteration:
+                    return
+                finally:
+                    await gen.aclose()
+                request.headers.pop("Authorization", None)
+                # Wait outside the SDK's context.lock (no-op when owned).
+                await self._begin_change(state, wait=True)
+        finally:
+            self._end_change(state)
+
+    def _close_listener(self) -> None:
+        if self._listener is not None:
+            self._listener.server_close()
+            self._listener = None
+
+
+def _uses_client_credentials(
+    flow: str, client_id: str | None, client_secret: str | None
+) -> bool:
+    """Whether the OAuth flags select the client-credentials grant."""
+    return flow == "client_credentials" or bool(
+        flow == "auto" and client_id and client_secret
+    )
 
 
 def build_oauth_provider(
     server_url: str,
     *,
+    interactive: bool,
+    login_hint: str,
     client_id: str | None = None,
     client_secret: str | None = None,
     client_name: str = "mcp2cli",
@@ -1436,44 +1653,61 @@ def build_oauth_provider(
     - ``"client_credentials"``: always use client credentials (requires both
       client_id and client_secret).
 
-    redirect_uri controls the full callback URL (scheme, host, port, path).
-    When None, the redirect_uri of a cached registration is reused (issue
-    #54), else http://127.0.0.1:<random-free-port>/callback.
+    Building the provider binds, connects and writes nothing: credentials
+    are read from the record, and the callback listener and its port are
+    settled only when a login starts (``_prepare_login``).
 
-    Building the provider binds nothing: the loopback listener is bound only
-    when an interactive login starts, so concurrent invocations that merely
-    use or refresh a token never compete for the callback port.
+    redirect_uri controls the full callback URL (scheme, host, port, path).
+    When None, a registered client keeps its registered redirect URI and
+    otherwise http://127.0.0.1:<free-port>/callback is used.
 
     manual_callback skips the local callback server entirely and reads the
     redirect URL from stdin instead, for hosts where the browser runs on a
     different machine (issue #71).
+
+    interactive: whether a login may open a browser or prompt; when False a
+    needed login fails with ``AuthFailure.LOGIN_REQUIRED``, whose message
+    tells the user to run ``login_hint``.
     """
-    storage = FileTokenStorage(server_url)
+    from mcp.shared.auth import OAuthClientInformationFull, OAuthClientMetadata
+    from pydantic import AnyUrl
 
-    use_client_credentials = (
-        flow == "client_credentials"
-        or (flow == "auto" and client_id and client_secret)
-    )
+    from mcp2cli.auth_store import AuthStore
 
-    if use_client_credentials:
+    store = AuthStore(server_url)
+
+    if _uses_client_credentials(flow, client_id, client_secret):
         from mcp.client.auth.extensions.client_credentials import (
             ClientCredentialsOAuthProvider,
         )
 
-        class _RobustClientCredentialsProvider(ClientCredentialsOAuthProvider):
+        cc_storage = RecordTokenStorage(
+            store,
+            OAuthClientInformationFull(
+                client_id=client_id,
+                client_secret=client_secret,
+                redirect_uris=None,
+                grant_types=["client_credentials"],
+                token_endpoint_auth_method="client_secret_basic",
+                scope=scope,
+            ),
+        )
+
+        class _RobustClientCredentialsProvider(
+            _LockedAuthFlow, ClientCredentialsOAuthProvider
+        ):
             """Client-credentials provider that restores expiry across restarts.
 
-            Issue #57: the upstream ``_initialize`` reloads tokens from disk
-            without recomputing ``token_expiry_time``, so an expired access
-            token looks valid after a process restart and a stale Bearer is
-            sent — triggering a 401 before the provider re-authenticates.
-            Restore the expiry from the sidecar so expired tokens are detected
-            proactively.
+            Issue #57: the upstream ``_initialize`` reloads tokens without
+            their absolute expiry, so an expired access token looks valid
+            after a process restart and a stale Bearer is sent — triggering a
+            401 before the provider re-authenticates. The record carries the
+            expiry (restored by ``_LockedAuthFlow._initialize``), so expired
+            tokens are detected proactively. No user is needed: on a
+            read-only store the token is fetched into memory only.
             """
 
-            async def _initialize(self) -> None:
-                await super()._initialize()
-                _restore_token_expiry_from_sidecar(self.context)
+            needs_user = False
 
         # v2 renamed the `scopes` argument to `scope`.
         import inspect
@@ -1486,153 +1720,20 @@ def build_oauth_provider(
         )
         return _RobustClientCredentialsProvider(
             server_url=server_url,
-            storage=storage,
+            storage=cc_storage,
             client_id=client_id,
             client_secret=client_secret,
+            interactive=interactive,
+            login_hint=login_hint,
             **{scope_kwarg: scope},
         )
 
     from mcp.client.auth.oauth2 import OAuthClientProvider
-    from mcp.shared.auth import OAuthClientInformationFull, OAuthClientMetadata
-
-    class _RobustOAuthClientProvider(OAuthClientProvider):
-        """OAuthClientProvider with cross-process expiry + stale-DCR recovery.
-
-        Fixes for issue #50 — Atlassian "Internal Server Error" on next-day
-        OAuth calls. The upstream SDK has two gaps when state is reloaded
-        from disk in a new process:
-
-        1. ``_initialize`` reloads ``current_tokens`` from storage but never
-           recomputes ``token_expiry_time`` from the bare ``OAuthToken``
-           dump (which only carries ``expires_in``). An expired access
-           token therefore looks valid, is sent, and only the 401 fallback
-           runs — skipping the refresh-token grant entirely.
-
-        2. The 401 fallback re-uses the cached DCR ``client_id`` because
-           ``client_info`` was reloaded from disk; if the auth server has
-           since forgotten that registration, ``/authorize`` returns an
-           opaque 500 page rather than a clean ``invalid_client`` redirect
-           and the CLI hangs on the callback.
-
-        We patch both by restoring ``token_expiry_time`` from a sidecar
-        we persist in :class:`FileTokenStorage`, and — only when the token
-        endpoint *definitively* rejects the client or grant — by wiping the
-        cached ``client_info`` from disk and memory so the subsequent re-auth
-        performs fresh Dynamic Client Registration.
-
-        Issue #59: the wipe must NOT fire on a transient refresh failure (a
-        brief 5xx, clock skew, a momentarily-unhappy token endpoint). Erasing
-        ``client.json``/``tokens.json`` on a transient blip forces a full
-        interactive ``authorization_code`` consent on the next call, which
-        permanently bricks any headless/scheduled run that has no browser. We
-        therefore preserve the persisted OAuth state on anything that isn't a
-        clean ``invalid_client``/``invalid_grant`` so a later retry can refresh
-        again on its own.
-
-        The SDK also forgets the discovered authorization server across
-        processes, while it refreshes an expired token before discovery can
-        run. We persist the discovery that issued the tokens and restore it
-        here, so the refresh reaches the real token endpoint instead of
-        ``<mcp-origin>/token``.
-        """
-
-        async def _initialize(self) -> None:
-            await super()._initialize()
-            _restore_token_expiry_from_sidecar(self.context)
-            storage = self.context.storage
-            if isinstance(storage, FileTokenStorage):
-                storage.restore_discovery(self.context)
-
-        async def _handle_token_response(self, response) -> None:
-            await super()._handle_token_response(response)
-            # Tokens were just issued, so the discovery in context is the
-            # one that issued them; it is what the next process refreshes at.
-            storage = self.context.storage
-            if isinstance(storage, FileTokenStorage):
-                storage.set_discovery(self.context)
-                # Save the client with the tokens it was issued to. A second
-                # login that found our callback port busy drops client.json
-                # (issue #54 recovery); without it these tokens could never
-                # be refreshed.
-                if self.context.client_info is not None:
-                    storage.write_client_info(self.context.client_info)
-
-        @staticmethod
-        async def _refresh_failure_is_definitive(response) -> bool:
-            """Return True only when a failed refresh means the cached client
-            or grant is genuinely dead and must be discarded to recover.
-
-            Distinguishes a definitive ``invalid_client`` / ``invalid_grant``
-            rejection (RFC 6749 §5.2) from a transient transport/server error.
-            Returns False — i.e. "keep the persisted state" — for a 5xx, a
-            malformed body, or any other failure a later retry might survive
-            (issue #59).
-            """
-            status = getattr(response, "status_code", None)
-            # Per RFC 6749 §5.2 a 401 from the token endpoint means client
-            # authentication failed (invalid_client) even when the body
-            # carries no machine-readable error code — definitive.
-            if status == 401:
-                return True
-            # Anything that isn't an OAuth 400/401 error response (notably a
-            # 5xx) is transient: keep the cache so the next run can retry.
-            if status != 400:
-                return False
-            try:
-                error = json.loads(await response.aread()).get("error")
-            except Exception:
-                # Unparseable body on a 400 — be conservative and preserve.
-                return False
-            return error in ("invalid_client", "invalid_grant", "unauthorized_client")
-
-        async def _handle_refresh_response(self, response) -> bool:
-            # Issue #58: RFC 6749 §5.1 permits a refresh response to omit
-            # refresh_token, in which case the previously issued one stays
-            # valid. The upstream SDK replaces current_tokens wholesale, so
-            # refresh_token becomes None and every later refresh fails for
-            # the lack of one. Remember the old token to carry it forward.
-            old_refresh_token = (
-                self.context.current_tokens.refresh_token
-                if self.context.current_tokens
-                else None
-            )
-            ok = await super()._handle_refresh_response(response)
-            if not ok:
-                # Refresh failed. Only when the token endpoint *definitively*
-                # rejects us (invalid_client / invalid_grant) do we wipe the
-                # cached DCR client_id + tokens so the subsequent 401 fallback
-                # performs a fresh registration instead of
-                # /authorize?client_id=<stale> → opaque 500 (issue #54).
-                #
-                # A transient failure (5xx, blip, clock skew) must NOT erase
-                # the cache — doing so would force an interactive consent that
-                # no headless/scheduled run can complete (issue #59). Leaving
-                # client.json/tokens.json in place lets the next run simply
-                # retry the refresh.
-                if await self._refresh_failure_is_definitive(response):
-                    self.context.client_info = None
-                    storage = self.context.storage
-                    if isinstance(storage, FileTokenStorage):
-                        storage.clear_client_info()
-                        storage.clear_tokens()
-                return ok
-            # Carry the prior refresh token forward when the server did not
-            # issue a new one, then re-persist so it survives a restart.
-            tokens = self.context.current_tokens
-            if tokens is not None and not tokens.refresh_token and old_refresh_token:
-                tokens = tokens.model_copy(update={"refresh_token": old_refresh_token})
-                self.context.current_tokens = tokens
-                storage = self.context.storage
-                if isinstance(storage, FileTokenStorage):
-                    await storage.set_tokens(tokens)
-            return ok
 
     _LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
 
-    # Whose port is it?  A port mcp2cli chose (cached or random) can be
-    # replaced by re-registering; one the caller fixed cannot.
-    port_chosen_by_caller = redirect_uri is not None
-
+    explicit_host: str | None = None
+    explicit_port: int | None = None
     if redirect_uri is not None:
         parsed = urlparse(redirect_uri)
         if parsed.scheme != "http":
@@ -1656,63 +1757,178 @@ def build_oauth_provider(
                 file=sys.stderr,
             )
             sys.exit(1)
-        callback_host = parsed.hostname
-        port = parsed.port
-    else:
-        # Issue #54: When DCR is used without an explicit redirect_uri,
-        # _find_free_port() picks a new random port on every run.  If a
-        # cached client.json already exists (from a prior run), its
-        # registered redirect_uris[0] carries the ORIGINAL port.  Sending
-        # an auth request with a different port causes the auth server to
-        # reject the mismatch ("callback URL is invalid").
-        #
-        # Fix: reuse the cached redirect_uri whatever the port's state right
-        # now.  A busy port here usually means a parallel mcp2cli run for the
-        # same server is logging in; discarding the registration because of
-        # it would orphan tokens.json (no client_info, no refresh).  Whether
-        # the port is free only matters once a login needs a listener, so
-        # redirect_handler decides then.
-        cached_uri = _get_cached_redirect_uri(storage)
-        cached = urlparse(cached_uri or "")
-        if cached_uri is not None and cached.port:
-            callback_host = cached.hostname or "127.0.0.1"
-            port = cached.port
-            redirect_uri = cached_uri
-        else:
-            port = _find_free_port()
-            callback_host = "127.0.0.1"
-            redirect_uri = f"http://127.0.0.1:{port}/callback"
+        explicit_host = parsed.hostname
+        explicit_port = parsed.port
 
-    client_metadata = OAuthClientMetadata(
-        client_name=client_name,
-        redirect_uris=[redirect_uri],
-        grant_types=["authorization_code", "refresh_token"],
-        response_types=["code"],
-        scope=scope,
-    )
+    def static_client_for(uri: str) -> OAuthClientInformationFull | None:
+        """The caller-supplied client, which skips dynamic registration.
 
-    if client_id:
-        # Pre-seed storage with the caller-supplied client_id so the OAuth
-        # provider skips dynamic client registration entirely.  The write is
-        # synchronous (plain file I/O) so no async context is needed here.
-        #
-        # When a client_secret is provided (confidential client, e.g. Slack),
-        # include it and use client_secret_post so the token-endpoint request
-        # sends the secret in the POST body.
-        if client_secret:
-            auth_method = "client_secret_post"
-        else:
-            auth_method = "none"
-        pre_client_info = OAuthClientInformationFull(
+        With a client_secret (confidential client, e.g. Slack) the token
+        request sends the secret in the POST body (``client_secret_post``).
+        """
+        if not client_id:
+            return None
+        return OAuthClientInformationFull(
             client_id=client_id,
             client_secret=client_secret,
-            token_endpoint_auth_method=auth_method,
-            redirect_uris=[redirect_uri],
+            token_endpoint_auth_method=(
+                "client_secret_post" if client_secret else "none"
+            ),
+            redirect_uris=[AnyUrl(uri)],
             grant_types=["authorization_code", "refresh_token"],
             response_types=["code"],
             scope=scope,
         )
-        storage.write_client_info(pre_client_info)
+
+    # Read-only: the record is loaded, nothing is written.
+    storage = RecordTokenStorage(store, None)
+    build_redirect_uri = (
+        redirect_uri or storage.registered_redirect_uri or _PLACEHOLDER_REDIRECT_URI
+    )
+    static_client = static_client_for(build_redirect_uri)
+    if static_client is not None:
+        storage.set_static_client(static_client)
+
+    class _RobustOAuthClientProvider(_LockedAuthFlow, OAuthClientProvider):
+        """OAuthClientProvider over the record store, with stale-DCR recovery.
+
+        Fixes for issue #50 — Atlassian "Internal Server Error" on next-day
+        OAuth calls. The upstream SDK has two gaps when state is reloaded
+        in a new process:
+
+        1. ``_initialize`` reloads ``current_tokens`` from storage but never
+           recomputes ``token_expiry_time`` from the bare ``OAuthToken``
+           (which only carries ``expires_in``). An expired access token
+           therefore looks valid, is sent, and only the 401 fallback runs —
+           skipping the refresh-token grant entirely.
+
+        2. The 401 fallback re-uses the stored DCR ``client_id``; if the auth
+           server has since forgotten that registration, ``/authorize``
+           returns an opaque 500 page rather than a clean ``invalid_client``
+           redirect and the CLI hangs on the callback.
+
+        ``_LockedAuthFlow`` restores ``token_expiry_time`` from the record's
+        absolute expiry; and only when the token endpoint *definitively*
+        rejects the client or grant do we clear the grant, so the subsequent
+        re-auth performs fresh Dynamic Client Registration.
+
+        Issue #59: the wipe must NOT fire on a transient refresh failure (a
+        brief 5xx, clock skew, a momentarily-unhappy token endpoint). Erasing
+        the stored client and tokens on a transient blip forces a full
+        interactive ``authorization_code`` consent on the next call, which
+        permanently bricks any headless/scheduled run that has no browser. We
+        therefore preserve the record on anything that isn't a clean
+        ``invalid_client``/``invalid_grant`` so a later retry can refresh
+        again on its own.
+
+        Nothing is bound at build time: ``_prepare_login`` settles the
+        redirect URI and starts the callback listener when a login starts.
+        """
+
+        needs_user = True
+
+        async def _handle_refresh_response(self, response) -> bool:
+            ok = await super()._handle_refresh_response(response)
+            if not ok and await self._refresh_failure_is_definitive(response):
+                self.context.client_info = None
+                storage.clear_grant()
+            return ok
+
+        async def _perform_authorization_code_grant(self):
+            # Backstop for paths that reach the authorization request without
+            # a 401 on the resource request (a 403 scope step-up).
+            if not self.interactive:
+                raise self._login_required()
+            return await super()._perform_authorization_code_grant()
+
+        async def _prepare_login(self) -> None:
+            """Settle the real redirect URI and start the callback listener."""
+            self._close_listener()
+            uri = self._settle_redirect_uri()
+            self.context.client_metadata.redirect_uris = [AnyUrl(uri)]
+            client = static_client_for(uri)
+            if client is not None:
+                storage.set_static_client(client)
+                self.context.client_info = client
+
+        def _settle_redirect_uri(self) -> str:
+            if redirect_uri is not None and explicit_host is not None and explicit_port is not None:
+                if not manual_callback:
+                    try:
+                        self._listener = _CallbackHTTPServer(explicit_host, explicit_port)
+                    except OSError as exc:
+                        if exc.errno not in _ADDR_IN_USE:
+                            raise
+                        raise OAuthCallbackPortInUseError(
+                            f"OAuth callback port {explicit_port} on {explicit_host} is in use. "
+                            "Free it or pass another --oauth-redirect-uri, then retry."
+                        ) from exc
+                return redirect_uri
+            registered = storage.registered_redirect_uri
+            if registered is not None:
+                if manual_callback:
+                    return registered
+                parsed = urlparse(registered)
+                if parsed.port is not None:
+                    try:
+                        self._listener = _CallbackHTTPServer(
+                            parsed.hostname or "127.0.0.1", parsed.port
+                        )
+                        return registered
+                    except OSError as exc:
+                        # Only a busy port justifies a new client; a denied
+                        # listen (a sandbox) must not cost the grant.
+                        if exc.errno not in _ADDR_IN_USE:
+                            raise
+                # Another program holds the registered port: register a new
+                # client for a new port (issue #54).
+                storage.clear_grant()
+                self.context.client_info = None
+            if manual_callback:
+                return f"http://127.0.0.1:{_find_free_port()}/callback"
+            self._listener = _CallbackHTTPServer("127.0.0.1", 0)
+            return f"http://127.0.0.1:{self._listener.server_address[1]}/callback"
+
+        async def _await_loopback_callback(self):
+            server = self._listener
+            if server is None:
+                raise RuntimeError("OAuth callback listener was not started")
+            # Closing a socket another thread is still polling does not free
+            # the port on Linux, so the serving thread polls in short slices
+            # and is stopped and joined before the listener is closed.
+            server.timeout = 0.2
+            stop = threading.Event()
+
+            def serve() -> None:
+                while not stop.is_set():
+                    server.handle_request()
+
+            thread = threading.Thread(target=serve, daemon=True)
+            try:
+                thread.start()
+                if not server.done.wait(timeout=300):
+                    raise TimeoutError("OAuth callback timed out after 5 minutes")
+            finally:
+                stop.set()
+                thread.join(timeout=5)
+                self._close_listener()
+            if server.error:
+                raise RuntimeError(f"OAuth error: {server.error}")
+            if not server.auth_code:
+                raise RuntimeError("No authorization code received")
+            return _authorization_code_result(
+                server.auth_code,
+                server.state,
+                server.iss,
+            )
+
+    client_metadata = OAuthClientMetadata(
+        client_name=client_name,
+        redirect_uris=[AnyUrl(build_redirect_uri)],
+        grant_types=["authorization_code", "refresh_token"],
+        response_types=["code"],
+        scope=scope,
+    )
 
     if manual_callback:
         # Nothing on this host can receive the redirect (e.g. a VPS reached
@@ -1735,90 +1951,32 @@ def build_oauth_provider(
         async def callback_handler():
             code, state, iss = await anyio.to_thread.run_sync(_prompt_oauth_callback)
             return _authorization_code_result(code, state, iss)
-    else:
-        # The listener is bound per login, never at build time: most
-        # invocations only use or refresh a token, and a socket held for the
-        # whole run makes parallel runs for the same server collide on the
-        # callback port.  redirect_handler binds it before opening the browser
-        # and hands it to callback_handler, which serves one redirect and
-        # closes it.
-        server: _CallbackHTTPServer | None = None
 
-        async def redirect_handler(auth_url: str) -> None:
-            nonlocal server
-            _CallbackHandler.auth_code = None
-            _CallbackHandler.state = None
-            _CallbackHandler.iss = None
-            _CallbackHandler.error = None
-            _CallbackHandler.done = threading.Event()
-            try:
-                listener = _CallbackHTTPServer(callback_host, port)
-            except OSError as exc:
-                if port_chosen_by_caller:
-                    # Re-registering would land on the same fixed port, so
-                    # the registration (DCR or --oauth-client-id) is kept.
-                    hint = "Free it or pass another --oauth-redirect-uri, then retry."
-                else:
-                    # The registration is pinned to a port something else
-                    # holds (issue #54): drop it so the next run registers a
-                    # fresh port. tokens.json is left for the next login to
-                    # replace.
-                    storage.clear_client_info()
-                    hint = "Retry; the next run registers a new callback port."
-                raise OAuthCallbackPortInUseError(
-                    f"OAuth callback port {port} on {callback_host} is in use "
-                    f"({exc.strerror}), possibly by another mcp2cli login. {hint}"
-                ) from exc
-            try:
-                print("Opening browser for authorization...", file=sys.stderr)
-                print(f"If browser doesn't open, visit: {auth_url}", file=sys.stderr)
-                webbrowser.open(auth_url)
-            except BaseException:
-                listener.server_close()
-                raise
-            server = listener
+        return _RobustOAuthClientProvider(
+            server_url=server_url,
+            client_metadata=client_metadata,
+            storage=storage,
+            redirect_handler=redirect_handler,
+            callback_handler=callback_handler,
+            interactive=interactive,
+            login_hint=login_hint,
+        )
 
-        async def callback_handler():
-            nonlocal server
-            if server is None:
-                raise RuntimeError("OAuth callback requested before the login started")
-            listener, server = server, None
-            # Closing a socket another thread is still polling does not free
-            # the port on Linux, so the serving thread polls in short slices
-            # and is stopped and joined before the listener is closed.
-            listener.timeout = 0.2
-            stop = threading.Event()
+    async def open_browser(auth_url: str) -> None:
+        print("Opening browser for authorization...", file=sys.stderr)
+        print(f"If browser doesn't open, visit: {auth_url}", file=sys.stderr)
+        webbrowser.open(auth_url)
 
-            def serve() -> None:
-                while not stop.is_set():
-                    listener.handle_request()
-
-            thread = threading.Thread(target=serve, daemon=True)
-            try:
-                thread.start()
-                if not _CallbackHandler.done.wait(timeout=300):
-                    raise TimeoutError("OAuth callback timed out after 5 minutes")
-            finally:
-                stop.set()
-                thread.join(timeout=5)
-                listener.server_close()
-            if _CallbackHandler.error:
-                raise RuntimeError(f"OAuth error: {_CallbackHandler.error}")
-            if not _CallbackHandler.auth_code:
-                raise RuntimeError("No authorization code received")
-            return _authorization_code_result(
-                _CallbackHandler.auth_code,
-                _CallbackHandler.state,
-                _CallbackHandler.iss,
-            )
-
-    return _RobustOAuthClientProvider(
+    provider = _RobustOAuthClientProvider(
         server_url=server_url,
         client_metadata=client_metadata,
         storage=storage,
-        redirect_handler=redirect_handler,
-        callback_handler=callback_handler,
+        redirect_handler=open_browser,
+        interactive=interactive,
+        login_hint=login_hint,
     )
+    provider.context.callback_handler = provider._await_loopback_callback
+    return provider
 
 
 # ---------------------------------------------------------------------------
@@ -3301,13 +3459,16 @@ def _bake_list() -> None:
         print(f"{name:<20} {st:<10} {src:<50}")
 
 
-def _mask_secret(value: str) -> str:
-    """Mask a secret for display.
+def _is_secret_reference(value: str) -> bool:
+    """``env:`` and ``file:`` values name where a secret lives; they are
+    not secrets and may be shown."""
+    return value.startswith(("env:", "file:"))
 
-    ``env:`` and ``file:`` values are references, not secrets, and stay
-    readable so the config remains diagnosable.
-    """
-    if value.startswith("env:") or value.startswith("file:"):
+
+def _mask_secret(value: str) -> str:
+    """Mask a secret for display; references stay readable so the config
+    remains diagnosable."""
+    if _is_secret_reference(value):
         return value
     return value[:4] + "****" if len(value) > 4 else "****"
 
@@ -3501,7 +3662,7 @@ def _run_baked(name: str, argv: list[str]) -> None:
         prog=name,
         description=cfg.get("description"),
     )
-    _main_impl(synthetic_argv, bake_config=bake_config)
+    _main_impl(synthetic_argv, bake_config=bake_config, bake_name=name)
 
 
 # ---------------------------------------------------------------------------
@@ -4088,6 +4249,16 @@ def _exc_leaves(exc: BaseException) -> list[BaseException]:
     return [leaf for child in nested for leaf in _exc_leaves(child)]
 
 
+def _auth_error_leaf(exc: BaseException) -> AuthError | None:
+    """The auth failure inside *exc*, however deeply grouped, if any."""
+    from mcp2cli.auth_store import AuthError
+
+    for leaf in _exc_leaves(exc):
+        if isinstance(leaf, AuthError):
+            return leaf
+    return None
+
+
 def _exc_message(exc: BaseException) -> str:
     """Flatten an exception group into one terminal-safe line."""
     parts = []
@@ -4151,11 +4322,17 @@ def _quiet_windows_resets(fn):
 
 
 def _run_mcp_clean(fn, source: str):
-    """Run an MCP coroutine, reporting failures as one clean error line.
+    """Run an MCP coroutine, reporting failures as one clean error line."""
+    return _run_clean(fn, f"cannot use MCP server at {source}")
+
+
+def _run_clean(fn, failure: str):
+    """Run a coroutine, reporting failures as one ``Error: {failure}: ...`` line.
 
     Transport failures (bad URL, refused connection, 401/403) otherwise reach
     the terminal as a multi-level anyio ExceptionGroup traceback with the
-    actual cause buried at the bottom. Set MCP2CLI_DEBUG=1 for the traceback.
+    actual cause buried at the bottom; an auth failure exits with its own
+    code. Set MCP2CLI_DEBUG=1 for the traceback.
     """
     try:
         return anyio.run(_quiet_windows_resets(fn))
@@ -4167,6 +4344,9 @@ def _run_mcp_clean(fn, source: str):
         leaves = _exc_leaves(exc)
         if len(leaves) == 1 and isinstance(leaves[0], (SystemExit, KeyboardInterrupt)):
             raise leaves[0]
+        auth_error = _auth_error_leaf(exc)
+        if auth_error is not None:
+            _exit_auth_error(auth_error)
         if os.environ.get("MCP2CLI_DEBUG"):
             raise
         message = _exc_message(exc)
@@ -4183,7 +4363,7 @@ def _run_mcp_clean(fn, source: str):
             )
         else:
             hint = ""
-        print(f"Error: cannot use MCP server at {source}: {message}{hint}", file=sys.stderr)
+        print(f"Error: {failure}: {message}{hint}", file=sys.stderr)
         sys.exit(1)
 
 
@@ -4328,7 +4508,11 @@ def run_mcp_http(
         else:  # auto
             try:
                 return await _with_streamable()
-            except Exception:
+            except Exception as exc:
+                # An auth failure is about the server, not the transport:
+                # SSE would only run the whole locked flow a second time.
+                if _auth_error_leaf(exc) is not None:
+                    raise
                 return await _with_sse()
 
     rc = _run_mcp_clean(_run, url)
@@ -4740,7 +4924,7 @@ def _session_read_meta(name: str) -> dict | None:
 def _session_write_meta(meta_path: Path, meta: dict):
     """Publish metadata atomically — the starter and clients poll this file."""
     # Owner-only: the metadata carries the session token.
-    _write_private_file(meta_path, json.dumps(meta))
+    atomic_write_text(meta_path, json.dumps(meta))
 
 
 def _session_endpoint(meta: dict | None) -> dict | None:
@@ -4938,7 +5122,7 @@ def session_start(
     roots: list[str] | None = None,
 ):
     """Start a persistent session daemon."""
-    _make_private_dir(SESSIONS_DIR)  # it holds session tokens
+    make_private_dir(SESSIONS_DIR)  # it holds session tokens
 
     # Check if already running
     meta_path = _session_meta_path(name)
@@ -5678,7 +5862,10 @@ def _fetch_mcp_tools(
             else:  # auto
                 try:
                     await _via_streamable()
-                except Exception:
+                except Exception as exc:
+                    # See run_mcp_http: an auth failure is final.
+                    if _auth_error_leaf(exc) is not None:
+                        raise
                     await _via_sse()
 
     _run_mcp_clean(_run, source)
@@ -5949,6 +6136,23 @@ def _build_main_parser() -> argparse.ArgumentParser:
              "the redirect URL back from stdin. For hosts with no reachable browser, "
              "e.g. a VPS over SSH.",
     )
+    auth_action = pre.add_mutually_exclusive_group()
+    auth_action.add_argument(
+        "--auth-login",
+        action="store_true",
+        help="Log in with --oauth now (browser or manual callback), then exit",
+    )
+    auth_action.add_argument(
+        "--auth-status",
+        action="store_true",
+        help="Print valid, refreshable or absent for the stored OAuth login "
+             "(exit 3 when absent); makes no network call",
+    )
+    auth_action.add_argument(
+        "--auth-logout",
+        action="store_true",
+        help="Delete the stored OAuth login for the server, then exit",
+    )
     # Resource flags
     pre.add_argument(
         "--list-resources", action="store_true", help="List available resources"
@@ -6019,15 +6223,96 @@ def _validate_source_modes(pre_args, pre, remaining) -> None:
         sys.exit(1)
 
 
-def _setup_oauth(pre_args):
+def _oauth_server_url(pre_args) -> str | None:
+    """The URL OAuth discovery and the credential record are keyed on."""
+    server_url = pre_args.mcp or pre_args.graphql
+    if not server_url and pre_args.spec:
+        if pre_args.spec.startswith("http"):
+            server_url = pre_args.spec
+        else:
+            server_url = pre_args.base_url
+    return server_url
+
+
+def _is_interactive(pre_args) -> bool:
+    """Whether a login may open a browser or prompt on this invocation."""
+    return bool(
+        pre_args.auth_login
+        or pre_args.oauth_manual_callback
+        or (sys.stdin.isatty() and sys.stderr.isatty())
+    )
+
+
+def _login_hint(pre_args, bake_name: str | None) -> str:
+    """The command the user runs to log in again, as typed for this invocation."""
+    wrapper = os.environ.get("MCP2CLI_COMMAND")
+    if wrapper:
+        return f"{wrapper} --auth-login"
+    if bake_name is not None:
+        return f"mcp2cli @{bake_name} --auth-login"
+    argv = ["mcp2cli"]
+    if pre_args.mcp:
+        argv += ["--mcp", pre_args.mcp]
+    elif pre_args.graphql:
+        argv += ["--graphql", pre_args.graphql]
+    elif pre_args.spec:
+        argv += ["--spec", pre_args.spec]
+        if pre_args.base_url:
+            argv += ["--base-url", pre_args.base_url]
+    argv.append("--oauth")
+    if pre_args.oauth_client_id:
+        argv += ["--oauth-client-id", pre_args.oauth_client_id]
+    secret = pre_args.oauth_client_secret
+    if secret:
+        if not _is_secret_reference(secret):
+            secret = "<client-secret>"
+        argv += ["--oauth-client-secret", secret]
+    if pre_args.oauth_scope:
+        argv += ["--oauth-scope", pre_args.oauth_scope]
+    if pre_args.oauth_redirect_uri:
+        argv += ["--oauth-redirect-uri", pre_args.oauth_redirect_uri]
+    if pre_args.oauth_flow != "auto":
+        argv += ["--oauth-flow", pre_args.oauth_flow]
+    if pre_args.oauth_manual_callback:
+        argv.append("--oauth-manual-callback")
+    argv.append("--auth-login")
+    return shlex.join(argv)
+
+
+def _exit_auth_error(err: AuthError) -> NoReturn:
+    print(f"Error: {err.message}", file=sys.stderr)
+    sys.exit(err.failure.exit_code)
+
+
+def _oauth_enabled(pre_args) -> bool:
+    return bool(
+        pre_args.oauth or pre_args.oauth_client_id or pre_args.oauth_client_secret
+    )
+
+
+def _require_oauth_server_url(pre_args) -> str:
+    """The OAuth server URL; exits when this source cannot use OAuth."""
+    if pre_args.mcp_stdio:
+        print(
+            "Error: OAuth is not supported with --mcp-stdio", file=sys.stderr
+        )
+        sys.exit(1)
+    server_url = _oauth_server_url(pre_args)
+    if not server_url:
+        print(
+            "Error: OAuth requires an HTTP URL (use --base-url with local spec files)",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    return server_url
+
+
+def _setup_oauth(pre_args, bake_name: str | None = None):
     """Build OAuth provider if --oauth flags are present.
 
     Returns oauth_provider or None.  Exits on invalid flag combinations.
     """
-    use_oauth = (
-        pre_args.oauth or pre_args.oauth_client_id or pre_args.oauth_client_secret
-    )
-    if not use_oauth:
+    if not _oauth_enabled(pre_args):
         return None
 
     if pre_args.oauth_client_secret and not pre_args.oauth_client_id:
@@ -6036,24 +6321,7 @@ def _setup_oauth(pre_args):
             file=sys.stderr,
         )
         sys.exit(1)
-    if pre_args.mcp_stdio:
-        print(
-            "Error: OAuth is not supported with --mcp-stdio", file=sys.stderr
-        )
-        sys.exit(1)
-    # Determine OAuth server URL for discovery
-    server_url = pre_args.mcp or pre_args.graphql
-    if not server_url and pre_args.spec:
-        if pre_args.spec.startswith("http"):
-            server_url = pre_args.spec
-        else:
-            server_url = pre_args.base_url
-    if not server_url:
-        print(
-            "Error: OAuth requires an HTTP URL (use --base-url with local spec files)",
-            file=sys.stderr,
-        )
-        sys.exit(1)
+    server_url = _require_oauth_server_url(pre_args)
     client_id = (
         resolve_secret(pre_args.oauth_client_id) if pre_args.oauth_client_id else None
     )
@@ -6079,7 +6347,124 @@ def _setup_oauth(pre_args):
         redirect_uri=pre_args.oauth_redirect_uri,
         flow=flow,
         manual_callback=getattr(pre_args, "oauth_manual_callback", False),
+        interactive=_is_interactive(pre_args),
+        login_hint=_login_hint(pre_args, bake_name),
     )
+
+
+async def auth_probe(provider: _LockedAuthFlow, url: str) -> None:
+    """Send one request through *provider*, so a login happens if one is due,
+    and fail unless the server accepted credentials the provider holds.
+
+    A 401 means even a fresh login was refused. For a user's login the
+    record must also hold a token afterwards: a server that answers without
+    asking for authorization (a public URL, a 404/405 routed before auth)
+    or fails with a 5xx stored nothing, and the next call would just ask for
+    ``--auth-login`` again.
+    """
+    from mcp.shared._httpx_utils import create_mcp_http_client
+
+    from mcp2cli.auth_store import AuthError, AuthFailure, TokenState
+
+    async with create_mcp_http_client(auth=provider) as client:
+        async with client.stream("GET", url) as response:
+            status = response.status_code
+    prefix = f"login for {url} did not complete: the server"
+    if status == 401:
+        raise AuthError(
+            AuthFailure.LOGIN_NOT_COMPLETED,
+            f"{prefix} still answered HTTP 401 after authorization; check the "
+            "server and the --oauth-* options",
+        )
+    if not provider.needs_user:
+        return
+    storage = provider.context.storage
+    storage.reload()
+    stored = storage.token_state() is not TokenState.ABSENT
+    if status >= 500:
+        detail = "" if stored else "; nothing was stored"
+        raise AuthError(
+            AuthFailure.LOGIN_NOT_COMPLETED,
+            f"{prefix} answered HTTP {status}{detail}",
+        )
+    if not stored:
+        raise AuthError(
+            AuthFailure.LOGIN_NOT_COMPLETED,
+            f"{prefix} answered HTTP {status} and did not request authorization; "
+            "nothing was stored",
+        )
+
+
+def _auth_status(pre_args, url: str) -> TokenState:
+    """The stored login's state for these flags; reads only the record.
+
+    Client credentials can always fetch a new token, so they are never
+    ``absent``. The flow is decided from the raw flags with the rule
+    ``build_oauth_provider`` applies, without resolving the secret.
+    """
+    from mcp2cli.auth_store import AuthStore, TokenState
+
+    record = AuthStore(url).load()
+    client_id = (
+        resolve_secret(pre_args.oauth_client_id)
+        if pre_args.oauth_client_id
+        else record.client.client_id if record and record.client else None
+    )
+    state = (
+        record.token_state(client_id, time.time()) if record else TokenState.ABSENT
+    )
+    client_credentials = _uses_client_credentials(
+        pre_args.oauth_flow, pre_args.oauth_client_id, pre_args.oauth_client_secret
+    )
+    if client_credentials and state is not TokenState.VALID:
+        return TokenState.REFRESHABLE
+    return state
+
+
+def _auth_logout(url: str, login_hint: str) -> None:
+    """Delete the record under its lock, so no refresh or login is mid-write."""
+    from mcp2cli.auth_store import AuthStore
+
+    store = AuthStore(url)
+    _acquire_store(store, LOCK_WAIT_NONINTERACTIVE, login_hint)
+    try:
+        store.delete()
+    except OSError as exc:
+        raise _store_not_writable(store) from exc
+    finally:
+        store.release()
+
+
+def _handle_auth_flags(pre_args, bake_name: str | None) -> None:
+    """Run --auth-login/--auth-status/--auth-logout and exit; no-op without them.
+
+    Status and logout only touch the credential record: they resolve no
+    secret, validate no flow and build no provider. Only login builds one.
+    """
+    if not (pre_args.auth_login or pre_args.auth_status or pre_args.auth_logout):
+        return
+    if not _oauth_enabled(pre_args):
+        print("Error: --auth-* flags require --oauth", file=sys.stderr)
+        sys.exit(1)
+    from mcp2cli.auth_store import AuthError, AuthFailure, TokenState
+
+    url = _require_oauth_server_url(pre_args)
+    if pre_args.auth_logout:
+        try:
+            _auth_logout(url, _login_hint(pre_args, bake_name))
+        except AuthError as err:
+            _exit_auth_error(err)
+        print(f"logged out: {url}", file=sys.stderr)
+    elif pre_args.auth_status:
+        state = _auth_status(pre_args, url)
+        print(state.value)
+        if state is TokenState.ABSENT:
+            sys.exit(AuthFailure.LOGIN_REQUIRED.exit_code)
+    else:
+        provider = _setup_oauth(pre_args, bake_name)
+        _run_clean(lambda: auth_probe(provider, url), f"cannot log in to {url}")
+        print(f"logged in: {url}", file=sys.stderr)
+    sys.exit(0)
 
 
 def _handle_session_operations(
@@ -6429,7 +6814,11 @@ def _handle_openapi_mode(
     record_usage(src_hash, cmd.tool_name or cmd.graphql_field_name or cmd.name)
 
 
-def _main_impl(argv: list[str], bake_config: BakeConfig | None = None):
+def _main_impl(
+    argv: list[str],
+    bake_config: BakeConfig | None = None,
+    bake_name: str | None = None,
+):
     pre = _build_main_parser()
 
     # Split argv at the subcommand boundary so that tool parameters whose
@@ -6466,7 +6855,8 @@ def _main_impl(argv: list[str], bake_config: BakeConfig | None = None):
             file=sys.stderr,
         )
         sys.exit(1)
-    oauth_provider = _setup_oauth(pre_args)
+    _handle_auth_flags(pre_args, bake_name)
+    oauth_provider = _setup_oauth(pre_args, bake_name)
 
     if _handle_session_operations(
         pre_args, auth_headers, env_vars, remaining, search_pattern

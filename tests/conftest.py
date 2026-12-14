@@ -352,7 +352,7 @@ def _short_tmp_dir() -> Path:
 
 
 @pytest.fixture(autouse=True)
-def _clean_cache(monkeypatch):
+def _clean_cache(tmp_path, monkeypatch):
     """Keep every test away from the real ~/.cache and ~/.config.
 
     Paths derived from CACHE_DIR at import time are patched too, and the
@@ -360,6 +360,7 @@ def _clean_cache(monkeypatch):
     interpreters that only see the environment -- use the same directories.
     """
     import mcp2cli
+    import mcp2cli.auth_store
 
     root = _short_tmp_dir()
     cache = root / "cache"
@@ -367,7 +368,8 @@ def _clean_cache(monkeypatch):
     monkeypatch.setenv("MCP2CLI_CONFIG_DIR", str(root / "config"))
     monkeypatch.setattr(mcp2cli, "CACHE_DIR", cache)
     monkeypatch.setattr(mcp2cli, "USAGE_FILE", cache / "usage.json")
-    monkeypatch.setattr(mcp2cli, "OAUTH_DIR", cache / "oauth")
+    monkeypatch.setenv("MCP2CLI_AUTH_DIR", str(tmp_path / "auth"))
+    monkeypatch.setattr(mcp2cli.auth_store, "AUTH_DIR", tmp_path / "auth")
     monkeypatch.setattr(mcp2cli, "SESSIONS_DIR", cache / "sessions")
     monkeypatch.setattr(mcp2cli, "CONFIG_DIR", root / "config")
     monkeypatch.setattr(mcp2cli, "BAKED_FILE", root / "config" / "baked.json")
