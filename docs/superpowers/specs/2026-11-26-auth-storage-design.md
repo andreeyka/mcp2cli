@@ -114,12 +114,15 @@ One file `<server-key>.json` holds one pydantic model, `AuthRecord`:
 - `client`: the registered client (`OAuthClientInformationFull`) when it
   came from dynamic registration, otherwise absent
 - `client_id`: the client the tokens were issued to
+- `grant_type`: `authorization_code` or `client_credentials`, the grant
+  the tokens came from; absent in records written before it was added,
+  which either grant may use
 - `tokens`: `OAuthToken` or absent
 - `expires_at`: absolute expiry of the access token, or absent
 
 The server key stays `sha256(server_url)[:16]`, typed as a `NewType`.
-Tokens whose `client_id` differs from the client in use are treated as
-absent. A client id and secret passed on the command line live in memory
+Tokens whose `client_id` or `grant_type` differs from the client and
+grant in use are treated as absent. A client id and secret passed on the command line live in memory
 only and are never written. A file that fails validation is treated as "no
 record" and is overwritten by the next successful login.
 

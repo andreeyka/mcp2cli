@@ -26,7 +26,8 @@ import sys
 import threading
 import time
 import webbrowser
-from contextlib import asynccontextmanager, suppress
+from collections.abc import Iterator
+from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass, field
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
@@ -44,7 +45,14 @@ if TYPE_CHECKING:
     from mcp.client.auth.oauth2 import OAuthContext
     from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
 
-    from mcp2cli.auth_store import AuthError, AuthRecord, AuthStore, OAuthDiscovery, TokenState
+    from mcp2cli.auth_store import (
+        AuthError,
+        AuthRecord,
+        AuthStore,
+        GrantType,
+        OAuthDiscovery,
+        TokenState,
+    )
 
 IS_WINDOWS = os.name == "nt"
 
@@ -906,12 +914,10 @@ def save_cache(key: str, data: dict):
 
 
 def _load_usage() -> dict:
-    """Load the usage tracking file. Returns empty dict on any failure."""
-    if not USAGE_FILE.exists():
-        return {}
+    """Treat missing, unreadable or corrupt usage data as an empty history."""
     try:
-        return json.loads(USAGE_FILE.read_text())
-    except (json.JSONDecodeError, OSError):
+        return json.loads(USAGE_FILE.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError, OSError):
         return {}
 
 
@@ -1008,9 +1014,14 @@ class RecordTokenStorage:
     """
 
     def __init__(
-        self, store: AuthStore, static_client: OAuthClientInformationFull | None
+        self,
+        store: AuthStore,
+        static_client: OAuthClientInformationFull | None,
+        *,
+        grant_type: GrantType,
     ) -> None:
         self.store = store
+        self.grant_type: GrantType = grant_type
         self.memory_only = False  # True: writes update the in-memory record only
         self._static_client = static_client
         self._record = self._read()
@@ -1018,7 +1029,16 @@ class RecordTokenStorage:
 
     @property
     def discovery(self) -> OAuthDiscovery | None:
-        return self._record.discovery if self._record.client_id == self.client_id else None
+        record = self._record
+        if record.client_id != self.client_id:
+            return None
+        if record.grant_type not in (None, self.grant_type):
+            return None
+        return record.discovery
+
+    def _tokens(self) -> OAuthToken | None:
+        """The record's tokens if they were issued to this client and grant."""
+        return self._record.tokens_for(self.client_id, grant_type=self.grant_type)
 
     def _read(self) -> AuthRecord:
         from mcp2cli.auth_store import AuthRecord
@@ -1049,7 +1069,7 @@ class RecordTokenStorage:
 
     @property
     def expires_at(self) -> float | None:
-        if self._record.tokens_for(self.client_id) is None:
+        if self._tokens() is None:
             return None
         return self._record.expires_at
 
@@ -1062,14 +1082,14 @@ class RecordTokenStorage:
         return str(client.redirect_uris[0])
 
     async def get_tokens(self) -> OAuthToken | None:
-        return self._record.tokens_for(self.client_id)
+        return self._tokens()
 
     async def set_tokens(self, tokens: OAuthToken) -> None:
         # _handle_token_response supplies discovery for each new grant.
         # Only a refresh may keep the old refresh token (RFC 6749 §6). Fill it
         # in on the SDK's current token before publishing the single record.
         if self.pending_discovery is None and tokens.refresh_token is None:
-            previous = self._record.tokens_for(self.client_id)
+            previous = self._tokens()
             if previous is not None:
                 tokens.refresh_token = previous.refresh_token
         expires_at = (
@@ -1082,6 +1102,7 @@ class RecordTokenStorage:
                     "discovery": self.pending_discovery or self.discovery,
                     "expires_at": expires_at,
                     "client_id": self.client_id,
+                    "grant_type": self.grant_type,
                 }
             )
         )
@@ -1103,6 +1124,7 @@ class RecordTokenStorage:
                 update={
                     "client": None,
                     "client_id": None,
+                    "grant_type": None,
                     "tokens": None,
                     "discovery": None,
                     "expires_at": None,
@@ -1115,7 +1137,9 @@ class RecordTokenStorage:
 
     def token_state(self) -> TokenState:
         """State of the tokens issued to the client in use, as of now."""
-        return self._record.token_state(self.client_id, time.time())
+        return self._record.token_state(
+            self.client_id, time.time(), grant_type=self.grant_type
+        )
 
 
 class _CallbackHandler(BaseHTTPRequestHandler):
@@ -1691,6 +1715,7 @@ def build_oauth_provider(
                 token_endpoint_auth_method="client_secret_basic",
                 scope=scope,
             ),
+            grant_type="client_credentials",
         )
 
         class _RobustClientCredentialsProvider(
@@ -1743,9 +1768,9 @@ def build_oauth_provider(
                 file=sys.stderr,
             )
             sys.exit(1)
-        if parsed.port is None:
+        if not parsed.port:
             print(
-                "Error: --oauth-redirect-uri must include an explicit port number "
+                "Error: --oauth-redirect-uri must include a positive port number "
                 "(e.g. http://localhost:3334/oauth/callback).",
                 file=sys.stderr,
             )
@@ -1781,7 +1806,7 @@ def build_oauth_provider(
         )
 
     # Read-only: the record is loaded, nothing is written.
-    storage = RecordTokenStorage(store, None)
+    storage = RecordTokenStorage(store, None, grant_type="authorization_code")
     build_redirect_uri = (
         redirect_uri or storage.registered_redirect_uri or _PLACEHOLDER_REDIRECT_URI
     )
@@ -2051,7 +2076,7 @@ def resolve_refs(spec: dict) -> dict:
 
     def _resolve(node, root, seen):
         if isinstance(node, dict):
-            if "$ref" in node:
+            if isinstance(node.get("$ref"), str):
                 ref = node["$ref"]
                 if ref in seen:
                     return node
@@ -2105,6 +2130,148 @@ def resolve_refs(spec: dict) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# OpenAPI: Swagger 2.0
+# ---------------------------------------------------------------------------
+
+# collectionFormat -> (style, explode). csv is the Swagger 2.0 default, where
+# OpenAPI 3 query arrays default to one parameter per item ("multi").
+_SWAGGER2_COLLECTION_FORMATS = {
+    "csv": ("form", False),
+    "ssv": ("spaceDelimited", False),
+    "pipes": ("pipeDelimited", False),
+    "multi": ("form", True),
+}
+_SWAGGER2_PARAM_KEYS = (
+    "name", "in", "description", "required", "collectionFormat", "allowEmptyValue",
+)
+
+
+def _swagger2_param_schema(param: dict) -> dict:
+    """The schema of a non-body parameter, which Swagger 2.0 writes inline
+    (``type``, ``items``, ``enum``, ...) next to ``name`` and ``in``."""
+    schema = {k: v for k, v in param.items() if k not in _SWAGGER2_PARAM_KEYS}
+    if schema.get("type") == "file":
+        schema.update(type="string", format="binary")
+    return schema
+
+
+def _swagger2_array_style(param: dict) -> dict:
+    if param.get("type") != "array":
+        return {}
+    style, explode = _SWAGGER2_COLLECTION_FORMATS.get(
+        param.get("collectionFormat"), _SWAGGER2_COLLECTION_FORMATS["csv"]
+    )
+    return {"style": style, "explode": explode}
+
+
+def _swagger2_operation(operation: dict, shared_params, global_consumes) -> dict:
+    """Rewrite one operation: inline parameter types move under ``schema``,
+    and the ``body`` or ``formData`` parameters become the ``requestBody``."""
+    out = {k: v for k, v in operation.items() if k not in ("parameters", "consumes")}
+    consumes = operation.get("consumes") or global_consumes
+    if not isinstance(consumes, list):
+        consumes = []
+    parameters: list[dict] = []
+    form_fields: list[dict] = []
+    body = None
+    for param in _merge_openapi_parameters(shared_params, operation.get("parameters")):
+        location = param.get("in")
+        if location == "body":
+            body = param
+        elif location == "formData":
+            form_fields.append(param)
+        else:
+            converted = {
+                k: param[k] for k in ("name", "in", "description", "required") if k in param
+            }
+            converted["schema"] = _swagger2_param_schema(param)
+            if location == "query":
+                converted.update(_swagger2_array_style(param))
+            parameters.append(converted)
+    out["parameters"] = parameters
+
+    multipart, urlencoded = "multipart/form-data", "application/x-www-form-urlencoded"
+    if body is not None:
+        media_types = [
+            t for t in consumes if t not in (multipart, urlencoded)
+        ] or ["application/json"]
+        schema = body.get("schema") or {}
+        out["requestBody"] = {"content": {t: {"schema": schema} for t in media_types}}
+    elif form_fields:
+        properties = {}
+        encoding = {}
+        for param in form_fields:
+            schema = _swagger2_param_schema(param)
+            if param.get("description"):
+                schema["description"] = param["description"]
+            properties[param["name"]] = schema
+            style = _swagger2_array_style(param)
+            if style:
+                encoding[param["name"]] = style
+        schema = {"type": "object", "properties": properties}
+        required = [p["name"] for p in form_fields if p.get("required")]
+        if required:
+            schema["required"] = required
+        # A file can only travel as multipart; otherwise urlencoded is the
+        # default unless the operation consumes multipart alone.
+        has_file = any(p.get("type") == "file" for p in form_fields)
+        if has_file or (multipart in consumes and urlencoded not in consumes):
+            out["requestBody"] = {"content": {multipart: {"schema": schema}}}
+        else:
+            out["requestBody"] = {
+                "content": {urlencoded: {"schema": schema, "encoding": encoding}}
+            }
+    return out
+
+
+def _swagger2_to_openapi3(spec: dict, default_scheme: str = "https") -> dict:
+    """Rewrite a Swagger 2.0 document into the OpenAPI 3 shape read here.
+
+    Swagger 2.0 keeps the base URL in ``host``/``basePath``/``schemes``,
+    parameter types next to the parameter rather than under ``schema``, and
+    the request body as ``in: body`` or ``in: formData`` parameters. Only what
+    commands are built from is converted; ``$ref``s are expected to be
+    resolved already. Anything that is not Swagger 2.0 is returned as it is,
+    so this is safe to apply to a document more than once.
+    """
+    if not str(spec.get("swagger", "")).startswith("2"):
+        return spec
+    dropped = ("swagger", "host", "basePath", "schemes", "consumes", "paths")
+    out = {k: v for k, v in spec.items() if k not in dropped}
+    out["openapi"] = "3.0.3"
+
+    host = spec.get("host")
+    base_path = spec.get("basePath") or ""
+    if base_path and not base_path.startswith("/"):
+        base_path = "/" + base_path
+    if host:
+        # Without `schemes`, Swagger 2.0 means the scheme the spec was served
+        # with, which the caller passes as *default_scheme*.
+        schemes = spec.get("schemes") or []
+        scheme = next((s for s in ("https", "http") if s in schemes), default_scheme)
+        out["servers"] = [{"url": f"{scheme}://{host}{base_path}"}]
+    elif base_path:
+        # No host means the one that served the spec: leave a relative URL.
+        out["servers"] = [{"url": base_path}]
+
+    paths = {}
+    for path, item in (spec.get("paths") or {}).items():
+        if not isinstance(item, dict):
+            paths[path] = item
+            continue
+        shared_params = item.get("parameters")
+        paths[path] = {
+            key: _swagger2_operation(value, shared_params, spec.get("consumes"))
+            if key in _HTTP_METHODS and isinstance(value, dict)
+            else value
+            for key, value in item.items()
+            if key != "parameters"
+        }
+    out["paths"] = paths
+    return out
+
+
+# ---------------------------------------------------------------------------
 # OpenAPI: spec loading
 # ---------------------------------------------------------------------------
 
@@ -2118,6 +2285,8 @@ def load_openapi_spec(
     oauth_provider: "httpx.Auth | None" = None,
 ) -> dict:
     is_url = source.startswith("http://") or source.startswith("https://")
+    # What a Swagger 2.0 spec without `schemes` means by its own scheme.
+    source_scheme = source.split(":", 1)[0] if is_url else "https"
 
     if is_url:
         key = cache_key or cache_key_for({
@@ -2127,7 +2296,9 @@ def load_openapi_spec(
         if not refresh:
             cached = load_cached(key, ttl)
             if cached is not None:
-                return cached
+                # A no-op unless the entry was cached before Swagger 2.0
+                # documents were converted.
+                return _swagger2_to_openapi3(cached, source_scheme)
 
         headers = dict(auth_headers)
         resp = _http_request(
@@ -2158,7 +2329,7 @@ def load_openapi_spec(
         print("Error: spec must contain 'paths'", file=sys.stderr)
         sys.exit(1)
 
-    spec = resolve_refs(spec)
+    spec = _swagger2_to_openapi3(resolve_refs(spec), source_scheme)
 
     if is_url:
         save_cache(key, spec)
@@ -2762,12 +2933,24 @@ def graphql_type_to_python(
     return py_type, is_non_null, None
 
 
+def _needs_arguments(field: dict) -> bool:
+    """True when a field has an argument that must be given: a non-null type
+    with no default value."""
+    return any(
+        (arg.get("type") or {}).get("kind") == "NON_NULL"
+        and arg.get("defaultValue") is None
+        for arg in field.get("args") or []
+    )
+
+
 def _build_selection_set(
     type_ref: dict, types_by_name: dict, depth: int = 2, seen: set | None = None
 ) -> str:
     """Auto-generate a GraphQL selection set from a return type.
 
     Depth 2 = scalar fields + one level of nested object scalar fields.
+    Fields that need arguments are left out: the selection passes none, and
+    the server rejects the whole document over one such field.
     """
     if seen is None:
         seen = set()
@@ -2791,6 +2974,8 @@ def _build_selection_set(
     seen = seen | {type_name}
     parts = []
     for f in fields:
+        if _needs_arguments(f):
+            continue
         f_named, _, _ = _unwrap_type(f["type"])
         f_kind = f_named.get("kind", "")
         if f_kind in ("SCALAR", "ENUM"):
@@ -2878,7 +3063,7 @@ def _build_graphql_param(arg: dict, types_by_name: dict) -> ParamDef:
         param_schema["items"] = {"type": item_map.get(item_type_name, "string")}
     elif named_t.get("kind") == "INPUT_OBJECT":
         param_schema["type"] = "object"
-    elif named_t.get("kind") == "ENUM":
+    elif named_t.get("kind") == "ENUM" or named_t.get("name") in ("String", "ID"):
         param_schema["type"] = "string"
 
     arg_desc = arg.get("description") or arg["name"]
@@ -4133,16 +4318,15 @@ def _serialize_openapi_query_params(cmd: CommandDef, query_params: dict) -> str:
         )
         if isinstance(value, dict):
             parts.append(_serialize_openapi_query_object(name, value, param))
-        elif isinstance(value, list) and not param.explode and separator is not None:
-            if not value:
+        elif isinstance(value, list):
+            atoms = [_query_atom(item) for item in value if item is not None]
+            if not atoms:
                 continue
-            atoms = [
-                quote(str(item).lower() if isinstance(item, bool) else str(item), safe="")
-                for item in value
-                if item is not None
-            ]
-            if atoms:
-                parts.append(f"{quote(name, safe='')}={separator.join(atoms)}")
+            encoded_name = quote(name, safe="")
+            if not param.explode and separator is not None:
+                parts.append(f"{encoded_name}={separator.join(atoms)}")
+            else:
+                parts.append("&".join(f"{encoded_name}={atom}" for atom in atoms))
         else:
             parts.append(str(httpx.QueryParams({name: value})))
     return "&".join(part for part in parts if part)
@@ -4172,8 +4356,10 @@ def execute_openapi(
         # base URL already carries (e.g. `/search?type=user`).
         parsed = httpx.URL(url)
         query = _serialize_openapi_query_params(cmd, query_params).encode("ascii")
-        if parsed.query:
+        if parsed.query and query:
             query = parsed.query + b"&" + query
+        elif parsed.query:
+            query = parsed.query
         url = parsed.copy_with(query=query)
 
     is_form = files is not None or cmd.content_type in (
@@ -4201,6 +4387,14 @@ def execute_openapi(
     try:
         if files is not None:
             payload = {"data": body, "files": files}
+        elif cmd.content_type == "multipart/form-data" and isinstance(body, dict):
+            # HTTPX URL-encodes data alone. A None filename makes each part a text field.
+            parts = [
+                (name, (None, _form_atom(item) if item is not None else ""))
+                for name, value in body.items()
+                for item in (value if isinstance(value, list) else [value])
+            ]
+            payload = {"files": parts}
         elif is_form:
             payload = {"data": body}
         else:
@@ -4319,6 +4513,34 @@ def _quiet_windows_resets(fn):
         return await fn()
 
     return _run
+
+
+async def _streamable_then_sse(via_streamable, via_sse):
+    """Run ``via_streamable``; fall back to ``via_sse`` only if it never connected.
+
+    ``--transport auto`` exists to cope with a server that does not speak
+    streamable-http. That shows up while the connection is being set up, so
+    ``via_streamable`` gets a ``connected`` callback and must call it once the
+    handshake (``session.initialize()``) has succeeded. After that point an
+    exception belongs to the request or to the live session (a JSON-RPC error,
+    a tool timeout, a dropped connection). Retrying it over SSE would hide the
+    real error behind an unrelated SSE failure and could run the request twice.
+
+    An auth failure is about the server, not the transport: it is raised
+    before the handshake, but SSE would only run the whole locked flow again.
+    """
+    connected = False
+
+    def _mark_connected():
+        nonlocal connected
+        connected = True
+
+    try:
+        return await via_streamable(_mark_connected)
+    except Exception as exc:
+        if connected or _auth_error_leaf(exc) is not None:
+            raise
+    return await via_sse()
 
 
 def _run_mcp_clean(fn, source: str):
@@ -4458,12 +4680,14 @@ def run_mcp_http(
 
         headers = dict(auth_headers) if auth_headers else None
 
-        async def _with_streamable():
+        async def _with_streamable(on_connected=None):
             async with _streamable_streams(
                 url, headers=headers, auth=oauth_provider
             ) as (read, write):
                 async with ClientSession(read, write, list_roots_callback=_roots_callback()) as session:
                     await session.initialize()
+                    if on_connected:
+                        on_connected()
                     return await _mcp_session(
                         session,
                         tool_name,
@@ -4506,14 +4730,7 @@ def run_mcp_http(
         elif transport == "streamable":
             return await _with_streamable()
         else:  # auto
-            try:
-                return await _with_streamable()
-            except Exception as exc:
-                # An auth failure is about the server, not the transport:
-                # SSE would only run the whole locked flow a second time.
-                if _auth_error_leaf(exc) is not None:
-                    raise
-                return await _with_sse()
+            return await _streamable_then_sse(_with_streamable, _with_sse)
 
     rc = _run_mcp_clean(_run, url)
     if rc:
@@ -5371,8 +5588,10 @@ def _run_session_daemon(config_json: str):
     async def _daemon():
         from mcp import ClientSession
 
-        async def _run_with_session(session):
+        async def _run_with_session(session, on_connected=None):
             await session.initialize()
+            if on_connected:
+                on_connected()
 
             # Publish metadata only once the endpoint is listening: the
             # starter polls this file, and a client must never be pointed at
@@ -5518,13 +5737,13 @@ def _run_session_daemon(config_json: str):
         else:
             headers = dict(auth_headers) if auth_headers else None
 
-            async def _via_streamable():
+            async def _via_streamable(on_connected=None):
                 async with _streamable_streams(source, headers=headers) as (
                     read,
                     write,
                 ):
                     async with ClientSession(read, write, list_roots_callback=_roots_callback(roots)) as session:
-                        await _run_with_session(session)
+                        await _run_with_session(session, on_connected)
 
             async def _via_sse():
                 from mcp.client.sse import sse_client
@@ -5538,10 +5757,7 @@ def _run_session_daemon(config_json: str):
             elif transport == "streamable":
                 await _via_streamable()
             else:
-                try:
-                    await _via_streamable()
-                except Exception:
-                    await _via_sse()
+                await _streamable_then_sse(_via_streamable, _via_sse)
 
     anyio.run(_quiet_windows_resets(_daemon))
 
@@ -5836,12 +6052,14 @@ def _fetch_mcp_tools(
 
             headers = dict(auth_headers) if auth_headers else None
 
-            async def _via_streamable():
+            async def _via_streamable(on_connected=None):
                 async with _streamable_streams(
                     source, headers=headers, auth=oauth_provider
                 ) as (read, write):
                     async with ClientSession(read, write, list_roots_callback=_roots_callback()) as session:
                         await session.initialize()
+                        if on_connected:
+                            on_connected()
                         await _extract_tools(session)
 
             async def _via_sse():
@@ -5860,13 +6078,7 @@ def _fetch_mcp_tools(
             elif transport == "streamable":
                 await _via_streamable()
             else:  # auto
-                try:
-                    await _via_streamable()
-                except Exception as exc:
-                    # See run_mcp_http: an auth failure is final.
-                    if _auth_error_leaf(exc) is not None:
-                        raise
-                    await _via_sse()
+                await _streamable_then_sse(_via_streamable, _via_sse)
 
     _run_mcp_clean(_run, source)
     return tools_result
@@ -6410,11 +6622,14 @@ def _auth_status(pre_args, url: str) -> TokenState:
         if pre_args.oauth_client_id
         else record.client.client_id if record and record.client else None
     )
-    state = (
-        record.token_state(client_id, time.time()) if record else TokenState.ABSENT
-    )
     client_credentials = _uses_client_credentials(
         pre_args.oauth_flow, pre_args.oauth_client_id, pre_args.oauth_client_secret
+    )
+    grant_type = "client_credentials" if client_credentials else "authorization_code"
+    state = (
+        record.token_state(client_id, time.time(), grant_type=grant_type)
+        if record
+        else TokenState.ABSENT
     )
     if client_credentials and state is not TokenState.VALID:
         return TokenState.REFRESHABLE
@@ -6788,7 +7003,9 @@ def _handle_openapi_mode(
                     base_url = origin + base_url
                 else:
                     base_url = origin
-            elif not base_url:
+            else:
+                # No server URL, or a relative one with no origin to resolve
+                # it against, because the spec came from a local file.
                 print(
                     "Error: cannot determine base URL. Use --base-url.", file=sys.stderr
                 )

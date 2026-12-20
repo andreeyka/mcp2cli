@@ -18,6 +18,7 @@ from mcp2cli.auth_store import (
 )
 
 URL = "https://as.example.com/mcp"
+AC = "authorization_code"
 HOLDER = Path(__file__).parent / "_auth_lock_holder.py"
 
 
@@ -79,14 +80,27 @@ def test_delete(tmp_path):
 
 
 def test_token_state():
-    assert _record().token_state("cid", now=2000.0) is TokenState.ABSENT
+    assert _record().token_state("cid", now=2000.0, grant_type=AC) is TokenState.ABSENT
     r = _record(discovery={})
-    assert r.token_state("cid", now=1999.0) is TokenState.VALID
-    assert r.token_state("cid", now=2000.0) is TokenState.REFRESHABLE
-    assert r.token_state("other", now=1999.0) is TokenState.ABSENT
-    assert _record(expires_at=None).token_state("cid", now=9e9) is TokenState.VALID
+    assert r.token_state("cid", now=1999.0, grant_type=AC) is TokenState.VALID
+    assert r.token_state("cid", now=2000.0, grant_type=AC) is TokenState.REFRESHABLE
+    assert r.token_state("other", now=1999.0, grant_type=AC) is TokenState.ABSENT
+    assert _record(expires_at=None).token_state("cid", now=9e9, grant_type=AC) is TokenState.VALID
     no_rt = _record(tokens=OAuthToken(access_token="AT", token_type="Bearer"))
-    assert no_rt.token_state("cid", now=2000.0) is TokenState.ABSENT
+    assert no_rt.token_state("cid", now=2000.0, grant_type=AC) is TokenState.ABSENT
+
+
+def test_token_state_respects_the_grant():
+    cc = _record(grant_type="client_credentials")
+    assert cc.token_state("cid", now=1999.0, grant_type=AC) is TokenState.ABSENT
+    assert (
+        cc.token_state("cid", now=1999.0, grant_type="client_credentials")
+        is TokenState.VALID
+    )
+    # Written before grant_type existed: either grant may use it.
+    legacy = _record()
+    for grant in (AC, "client_credentials"):
+        assert legacy.token_state("cid", now=1999.0, grant_type=grant) is TokenState.VALID
 
 
 def test_exit_codes():

@@ -26,6 +26,7 @@ AUTH_DIR = (
 )
 
 ServerKey = NewType("ServerKey", str)
+GrantType = Literal["authorization_code", "client_credentials"]
 
 
 def server_key_for(server_url: str) -> ServerKey:
@@ -81,17 +82,27 @@ class AuthRecord(BaseModel):
     schema_version: Literal[1] = 1
     server_url: str
     client_id: str | None = None  # client the tokens were issued to
+    # Grant the tokens came from. One client id may serve both a user login
+    # and a machine grant; neither may use the other's token. None in records
+    # written before this field, which either grant may still use.
+    grant_type: GrantType | None = None
     client: OAuthClientInformationFull | None = None  # only a dynamically registered client
     tokens: OAuthToken | None = None
     expires_at: float | None = None
 
-    def tokens_for(self, client_id: str | None) -> OAuthToken | None:
+    def tokens_for(
+        self, client_id: str | None, *, grant_type: GrantType
+    ) -> OAuthToken | None:
         if client_id != self.client_id:
+            return None
+        if self.grant_type is not None and self.grant_type != grant_type:
             return None
         return self.tokens
 
-    def token_state(self, client_id: str | None, now: float) -> TokenState:
-        tokens = self.tokens_for(client_id)
+    def token_state(
+        self, client_id: str | None, now: float, *, grant_type: GrantType
+    ) -> TokenState:
+        tokens = self.tokens_for(client_id, grant_type=grant_type)
         if tokens is None:
             return TokenState.ABSENT
         if self.expires_at is None or now < self.expires_at:
