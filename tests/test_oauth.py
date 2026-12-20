@@ -2468,8 +2468,25 @@ class TestConcurrentFlowsOnOneProvider:
 
     def test_sdk_never_refreshes_without_the_lock(self):
         """A token that expires between the flow's check and the SDK's own
-        check must not be refreshed by the SDK outside the lock."""
-        _seed_as(expires_in=-60)
+        check must not be refreshed by the SDK outside the lock.
+
+        The record carries the issuer metadata a real login stores: mcp 2.4
+        refreshes before the request only when it knows the issuer, so
+        without it the SDK would not attempt the refresh this test guards.
+        """
+        from mcp.shared.auth import OAuthMetadata
+
+        _seed_as(
+            expires_in=-60,
+            discovery={
+                "auth_server_url": "https://as.example.com",
+                "oauth_metadata": OAuthMetadata(
+                    issuer="https://as.example.com",
+                    authorization_endpoint="https://as.example.com/authorize",
+                    token_endpoint="https://as.example.com/token",
+                ),
+            },
+        )
         provider = _build(AS_URL)
         store = provider.context.storage.store
         real_is_valid = provider.context.is_token_valid
