@@ -1,5 +1,7 @@
 # OAuth Credential Storage Implementation Plan
 
+> **Status:** done. All tasks are implemented on the fork's `main`; see the spec's status line.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** One interactive login per server survives concurrent and sandboxed mcp2cli invocations: no lost registrations, no burned refresh tokens, no hangs, no writes or sockets when the token is valid.
@@ -54,7 +56,7 @@ Conditions the spec implies but does not list as required coverage; each has a t
 **Interfaces:**
 - Produces: `fsutil.atomic_write_text(path: Path, payload: str) -> None`. Temp file from `tempfile.mkstemp` in `path.parent` (so mode `0600`), write, flush, fsync, `os.replace`; on `PermissionError` from `os.replace` retry 6 times 10 ms apart (Windows readers); any failure removes the temp file and raises `OSError`. Does not create `path.parent`.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 ```python
 # tests/test_cache.py
@@ -94,20 +96,20 @@ def test_record_usage_on_readonly_dir_does_not_raise(tmp_path, monkeypatch):
     mcp2cli.record_usage("src", "tool")        # no exception
 ```
 
-- [ ] **Step 2: Run them, expect failure**
+- [x] **Step 2: Run them, expect failure**
 
 Run: `uv run --system-certs --extra test pytest tests/test_cache.py tests/test_usage.py -q`
 Expected: the four new tests fail (`No module named 'mcp2cli.fsutil'`, `PermissionError`).
 
-- [ ] **Step 3: Implement**
+- [x] **Step 3: Implement**
 
 Create `fsutil.atomic_write_text` by moving the body of `save_cache` into it. `save_cache` becomes: `CACHE_DIR.mkdir(parents=True, exist_ok=True)` then `atomic_write_text(...)`, the whole thing in `try/except OSError: return`. `_save_usage` does the same with `json.dumps(data, indent=2)`. Keep the existing docstring reasoning about atomicity on `atomic_write_text`.
 
-- [ ] **Step 4: Run the two files, expect all pass**
+- [x] **Step 4: Run the two files, expect all pass**
 
 Run: `uv run --system-certs --extra test pytest tests/test_cache.py tests/test_usage.py -q`
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/mcp2cli/fsutil.py src/mcp2cli/__init__.py tests/test_cache.py tests/test_usage.py
@@ -170,15 +172,15 @@ class AuthStore:
 
 `acquire` timeout message (exact): `another mcp2cli process is holding the login for {server_url}`.
 
-- [ ] **Step 1: Add test isolation**
+- [x] **Step 1: Add test isolation**
 
 In `tests/conftest.py`, extend the autouse `_clean_cache` fixture: `monkeypatch.setattr(mcp2cli.auth_store, "AUTH_DIR", tmp_path / "auth")` and `monkeypatch.setenv("MCP2CLI_AUTH_DIR", str(tmp_path / "auth"))` (the env var reaches subprocesses).
 
-- [ ] **Step 2: Write `tests/_auth_lock_holder.py`**
+- [x] **Step 2: Write `tests/_auth_lock_holder.py`**
 
 A script: `argv = [directory, server_url, ready_file, release_file, tokens_json_or_empty]`. It builds `AuthStore(server_url, directory=Path(directory))`, calls `acquire(5)`, touches `ready_file`, polls until `release_file` exists, then, if `tokens_json` is non-empty, saves a record built from it (`AuthRecord.model_validate_json`), releases and exits 0.
 
-- [ ] **Step 3: Write the failing tests** in `tests/test_auth_store.py`
+- [x] **Step 3: Write the failing tests** in `tests/test_auth_store.py`
 
 ```python
 URL = "https://as.example.com/mcp"
@@ -246,19 +248,19 @@ def test_is_writable(tmp_path):
     assert AuthStore(URL, directory=d).load() is None
 ```
 
-- [ ] **Step 4: Run, expect failure** (`No module named 'mcp2cli.auth_store'`)
+- [x] **Step 4: Run, expect failure** (`No module named 'mcp2cli.auth_store'`)
 
 Run: `uv run --system-certs --extra test pytest tests/test_auth_store.py -q`
 
-- [ ] **Step 5: Add the dependencies, implement `auth_store.py`**
+- [x] **Step 5: Add the dependencies, implement `auth_store.py`**
 
 `OAuthToken` and `OAuthClientInformationFull` come from `mcp.shared.auth`. `load` catches `OSError`, `ValueError` and `pydantic.ValidationError`. `save` writes `record.model_dump_json()`.
 
-- [ ] **Step 6: Run, expect pass; run the whole suite**
+- [x] **Step 6: Run, expect pass; run the whole suite**
 
 Run: `uv run --system-certs --extra test pytest -q`
 
-- [ ] **Step 7: Commit**
+- [x] **Step 7: Commit**
 
 ```bash
 git add pyproject.toml uv.lock .github src/mcp2cli/auth_store.py tests/test_auth_store.py tests/_auth_lock_holder.py tests/conftest.py
@@ -318,7 +320,7 @@ class RecordTokenStorage:                       # the SDK's TokenStorage protoco
 
 The redirect URI has to be final before the SDK registers a client, and the SDK registers before it calls `redirect_handler`. So `_prepare_login` is called from an `async_auth_flow` override on the auth-code provider: it delegates to `super().async_auth_flow(request)` and, when the response to the resource request (the yielded object is the `request` it was given) is a 401 or a 403, awaits `_prepare_login()` before sending that response on to the SDK generator. Task 4 replaces this override with the full locked flow, which keeps the same call point.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 ```python
 class TestRecordTokenStorage:
@@ -359,18 +361,18 @@ class TestPrepareLogin:
 
 Re-express, keeping every assertion that is about behaviour rather than file layout: `TestRobustOAuthClientProvider`, `TestRobustClientCredentialsProvider`, `TestBuildOAuthProvider`, `TestManualCallbackProvider`, `TestManualCallbackEndToEnd` (issues #50, #54, #57, #58, #59, #71). Where they seeded `tokens.json` / `client.json` / `tokens_meta.json`, seed one `AuthRecord` through `AuthStore.save`. Where they asserted files were kept or removed, assert on `store.load()`.
 
-- [ ] **Step 2: Run, expect failure**
+- [x] **Step 2: Run, expect failure**
 
 Run: `uv run --system-certs --extra test pytest tests/test_oauth.py -q`
 
-- [ ] **Step 3: Implement as specified above**
+- [x] **Step 3: Implement as specified above**
 
-- [ ] **Step 4: Run the whole suite, expect pass**
+- [x] **Step 4: Run the whole suite, expect pass**
 
 Run: `uv run --system-certs --extra test pytest -q`
 Also: `grep -n "FileTokenStorage\|OAUTH_DIR\|tokens_meta\|_get_cached_redirect_uri\|_restore_token_expiry" -r src tests` prints nothing.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/mcp2cli/__init__.py tests/test_oauth.py
@@ -454,11 +456,11 @@ async def async_auth_flow(self, request):
 - Remove the interim `_prepare_login` call from `redirect_handler`. `redirect_handler` raises `AuthError(LOGIN_REQUIRED, ...)` when `not self.interactive`, as a backstop for paths that reach it without a 401 on the resource request (403 scope step-up).
 - A 403 `insufficient_scope` response is passed to the SDK unchanged after `_lock_for_change()` and, when interactive, `_prepare_login()`.
 
-- [ ] **Step 1: Write a flow-driving test helper** in `tests/test_oauth.py`
+- [x] **Step 1: Write a flow-driving test helper** in `tests/test_oauth.py`
 
 `async def drive(provider, request, responder) -> list`: iterates `provider.async_auth_flow(request)`, answers each yielded request with `responder(yielded)` and returns the yielded requests in order. `responder` builds responses with the existing `_token_endpoint_response` style helper.
 
-- [ ] **Step 2: Write the failing tests**
+- [x] **Step 2: Write the failing tests**
 
 ```python
 class TestLockedAuthFlow:
@@ -523,22 +525,22 @@ def test_valid_token_in_sandbox_without_writes_or_listen(tmp_path):
     # assert returncode == 0 and stdout.strip() == "Bearer AT"
 ```
 
-- [ ] **Step 3: Run, expect failure**
+- [x] **Step 3: Run, expect failure**
 
 Run: `uv run --system-certs --extra test pytest tests/test_oauth.py -q`
 
-- [ ] **Step 4: Implement the mixin and wire it into both providers**
+- [x] **Step 4: Implement the mixin and wire it into both providers**
 
 Update every existing `build_oauth_provider(...)` call in `src` and `tests` for the two new required arguments; in `_setup_oauth` pass `interactive=True, login_hint=""` as placeholders that Task 5 replaces.
 
-- [ ] **Step 5: Run the whole suite on the installed SDK, then on the floor**
+- [x] **Step 5: Run the whole suite on the installed SDK, then on the floor**
 
 Run: `uv run --system-certs --extra test pytest -q`
 Run: `uv run --system-certs --extra test --with "mcp==1.26.0" pytest tests/test_oauth.py tests/test_auth_store.py -q`
 Run: `uv run --system-certs --extra test --with "mcp>=2,<3" pytest tests/test_oauth.py tests/test_auth_store.py -q`
 Expected: all pass on all three.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add src/mcp2cli/__init__.py tests/test_oauth.py
@@ -579,7 +581,7 @@ Flags `--auth-login`, `--auth-status`, `--auth-logout`: `store_true`, mutually e
 
 `_run_mcp_clean`: when any leaf from `_exc_leaves(exc)` is an `AuthError`, call `_exit_auth_error` with it before the generic branch. The `--auth-login` path catches `AuthError` the same way.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 ```python
 class TestLoginHint:
@@ -609,23 +611,23 @@ class TestAuthFlags:   # through mcp2cli.main(argv) with capsys, SystemExit code
 def test_auth_flags_are_not_baked()
 ```
 
-- [ ] **Step 2: Run, expect failure**
+- [x] **Step 2: Run, expect failure**
 
 Run: `uv run --system-certs --extra test pytest tests/test_oauth.py tests/test_bake.py -q`
 
-- [ ] **Step 3: Implement**
+- [x] **Step 3: Implement**
 
-- [ ] **Step 4: Update `README.md`**
+- [x] **Step 4: Update `README.md`**
 
 In the OAuth section (`:59-125`) and the options list (`:423-431`): credentials live in `~/.local/state/mcp2cli/auth/` (`MCP2CLI_AUTH_DIR`), one file per server, owner-only; the three flags; exit codes 3, 4 and 5 and what each means; `MCP2CLI_COMMAND` for wrappers; a sandbox note (allow writes to the auth directory; without it calls work until the token expires, then exit 4); an upgrade note that each server needs one new login and that `~/.cache/mcp2cli/oauth/` should be deleted by hand because it holds world-readable tokens from older versions. Remove the statement that tokens persist in `~/.cache/mcp2cli/oauth/`.
 
-- [ ] **Step 5: Run the whole suite on all three SDK pins**
+- [x] **Step 5: Run the whole suite on all three SDK pins**
 
 Run: `uv run --system-certs --extra test pytest -q`
 Run: `uv run --system-certs --extra test --with "mcp==1.26.0" pytest -q`
 Run: `uv run --system-certs --extra test --with "mcp>=2,<3" pytest -q`
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add src/mcp2cli/__init__.py README.md tests/test_oauth.py tests/test_bake.py

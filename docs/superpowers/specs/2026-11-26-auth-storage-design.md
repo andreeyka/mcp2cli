@@ -1,6 +1,8 @@
 # OAuth credential storage that survives agents and sandboxes
 
-Date: 2026-11-26. Status: awaiting approval.
+Date: 2026-11-26. Status: approved and implemented (ported to upstream
+3.11.0 in de77523, synced with upstream 3.12.0 in fork PR #3, which
+also added `grant_type`, a port of upstream #158).
 
 ## Intent
 
@@ -58,12 +60,10 @@ in an isolated cache directory; 5-9 follow from reading the code.
 - Session daemons (`--session-*`). They do not use OAuth today (the
   provider is never passed to them) and stay untouched.
 - Making OAuth work for OpenAPI and GraphQL requests. Found while
-  planning: those modes hand the provider to a synchronous `httpx.Client`,
-  which the SDK provider does not support. On SDK 1.26 the request goes out
-  with no `Authorization` header; on SDK 2.x it raises `TypeError`. This is
-  an existing defect independent of storage and needs its own change. The
-  store, the lock and the `--auth-*` flags built here are source-agnostic,
-  so that change will inherit them.
+  planning: those modes handed the provider to a synchronous `httpx.Client`,
+  which the SDK provider does not support. Upstream fixed this separately
+  (#150, in 3.11.0); OpenAPI and GraphQL requests now use the same store,
+  lock and `--auth-*` flags (`test_oauth_http_requests_use_sdk_auth`).
 - Sandbox network policy. If the sandbox blocks the MCP host, nothing here
   helps.
 
