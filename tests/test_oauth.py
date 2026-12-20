@@ -239,7 +239,9 @@ class TestRecordTokenStorage:
 
         store = _store()
         storage = mcp2cli.RecordTokenStorage(
-            store, _static_client("AgentGateway", client_secret="S")
+            store,
+            _static_client("AgentGateway", client_secret="S"),
+            grant_type="authorization_code",
         )
 
         async def _drive():
@@ -258,18 +260,92 @@ class TestRecordTokenStorage:
         import anyio
 
         _seed(client_id="old", tokens=_tokens(), expires_at=time.time() + 600)
-        storage = mcp2cli.RecordTokenStorage(_store(), _static_client("new"))
+        storage = mcp2cli.RecordTokenStorage(
+            _store(), _static_client("new"), grant_type="authorization_code"
+        )
 
         assert anyio.run(storage.get_tokens) is None
         assert storage.expires_at is None
 
+    @pytest.mark.parametrize(
+        "stored, used",
+        [
+            ("authorization_code", "client_credentials"),
+            ("client_credentials", "authorization_code"),
+        ],
+    )
+    def test_tokens_from_the_other_grant_are_absent(self, stored, used):
+        """One client id may run both grants; neither uses the other's token."""
+        import anyio
+
+        _seed(
+            client_id="AgentGateway", grant_type=stored,
+            tokens=_tokens(), expires_at=time.time() + 600,
+        )
+        storage = mcp2cli.RecordTokenStorage(
+            _store(), _static_client("AgentGateway", "S"), grant_type=used
+        )
+
+        assert anyio.run(storage.get_tokens) is None
+        assert storage.expires_at is None
+        assert storage.discovery is None
+
+    def test_record_from_before_grant_type_stays_usable(self):
+        """Records written before grant_type existed keep their login."""
+        import anyio
+
+        _seed(client_id="AgentGateway", tokens=_tokens(), expires_at=time.time() + 600)
+        storage = mcp2cli.RecordTokenStorage(
+            _store(), _static_client("AgentGateway"), grant_type="authorization_code"
+        )
+
+        assert anyio.run(storage.get_tokens).access_token == "AT"
+
+    @pytest.mark.parametrize("grant", ["authorization_code", "client_credentials"])
+    def test_saved_tokens_record_their_grant(self, grant):
+        import anyio
+
+        storage = mcp2cli.RecordTokenStorage(
+            _store(), _static_client("AgentGateway", "S"), grant_type=grant
+        )
+        anyio.run(storage.set_tokens, _tokens())
+
+        assert _store().load().grant_type == grant
+
+    def test_machine_grant_does_not_use_user_token_for_same_client(self):
+        """--oauth-client-id with a secret picks client credentials; a user
+        login stored for that client id must not be sent instead."""
+        import anyio
+
+        _seed(
+            client_id="AgentGateway", grant_type="authorization_code",
+            tokens=_tokens(access_token="USER-AT"), expires_at=time.time() + 600,
+        )
+        provider = _build(URL, client_id="AgentGateway", client_secret="S")
+
+        assert anyio.run(provider.context.storage.get_tokens) is None
+
+    def test_user_login_does_not_use_machine_token_for_same_client(self):
+        import anyio
+
+        _seed(
+            client_id="AgentGateway", grant_type="client_credentials",
+            tokens=_tokens(access_token="MACHINE-AT"), expires_at=time.time() + 600,
+        )
+        provider = _build(
+            URL, client_id="AgentGateway", client_secret="S",
+            flow="authorization_code",
+        )
+
+        assert anyio.run(provider.context.storage.get_tokens) is None
+
     def test_dynamic_client_roundtrip(self):
         import anyio
 
-        storage = mcp2cli.RecordTokenStorage(_store(), None)
+        storage = mcp2cli.RecordTokenStorage(_store(), None, grant_type="authorization_code")
         anyio.run(storage.set_client_info, _registered_client())
 
-        fresh = mcp2cli.RecordTokenStorage(_store(), None)
+        fresh = mcp2cli.RecordTokenStorage(_store(), None, grant_type="authorization_code")
         assert anyio.run(fresh.get_client_info) == _registered_client()
         assert fresh.client_id == "dcr-id"
         assert fresh.registered_redirect_uri == REGISTERED_URI
@@ -278,19 +354,19 @@ class TestRecordTokenStorage:
         """Issue #50: the absolute expiry survives into the next process."""
         import anyio
 
-        storage = mcp2cli.RecordTokenStorage(_store(), None)
+        storage = mcp2cli.RecordTokenStorage(_store(), None, grant_type="authorization_code")
         before = time.time()
         anyio.run(storage.set_tokens, _tokens(expires_in=3600))
         after = time.time()
 
-        fresh = mcp2cli.RecordTokenStorage(_store(), None)
+        fresh = mcp2cli.RecordTokenStorage(_store(), None, grant_type="authorization_code")
         assert before + 3600 <= fresh.expires_at <= after + 3600
 
     def test_set_tokens_without_expires_in(self):
         import anyio
 
         _seed(tokens=_tokens(), expires_at=1.0)
-        storage = mcp2cli.RecordTokenStorage(_store(), None)
+        storage = mcp2cli.RecordTokenStorage(_store(), None, grant_type="authorization_code")
         anyio.run(storage.set_tokens, _tokens(expires_in=None))
 
         assert storage.expires_at is None
@@ -299,7 +375,7 @@ class TestRecordTokenStorage:
     def test_memory_only_writes_nothing(self, tmp_path):
         import anyio
 
-        storage = mcp2cli.RecordTokenStorage(_store(), None)
+        storage = mcp2cli.RecordTokenStorage(_store(), None, grant_type="authorization_code")
         storage.memory_only = True
 
         async def _drive():
@@ -320,7 +396,7 @@ class TestRecordTokenStorage:
             tokens=_tokens(),
             expires_at=time.time() + 600,
         )
-        storage = mcp2cli.RecordTokenStorage(store, None)
+        storage = mcp2cli.RecordTokenStorage(store, None, grant_type="authorization_code")
         storage.clear_grant()
 
         record = store.load()
@@ -332,7 +408,7 @@ class TestRecordTokenStorage:
     def test_reload_reads_what_another_process_saved(self):
         import anyio
 
-        storage = mcp2cli.RecordTokenStorage(_store(), None)
+        storage = mcp2cli.RecordTokenStorage(_store(), None, grant_type="authorization_code")
         assert anyio.run(storage.get_tokens) is None
         _seed(tokens=_tokens(access_token="from-elsewhere"))
 
@@ -344,7 +420,7 @@ class TestRecordTokenStorage:
         reloads on every pass and must not drop it."""
         import anyio
 
-        storage = mcp2cli.RecordTokenStorage(_store(), None)
+        storage = mcp2cli.RecordTokenStorage(_store(), None, grant_type="authorization_code")
         storage.memory_only = True
         anyio.run(storage.set_tokens, _tokens(access_token="in-memory"))
         _seed(tokens=_tokens(access_token="on-disk"))
@@ -355,7 +431,9 @@ class TestRecordTokenStorage:
     def test_static_client_replaced_by_set_static_client(self):
         import anyio
 
-        storage = mcp2cli.RecordTokenStorage(_store(), _static_client("first"))
+        storage = mcp2cli.RecordTokenStorage(
+            _store(), _static_client("first"), grant_type="authorization_code"
+        )
         storage.set_static_client(_static_client("second"))
 
         assert storage.client_id == "second"
@@ -2871,6 +2949,19 @@ class TestAuthFlags:
         _no_network(monkeypatch)
         code = _cli(
             monkeypatch, "--mcp", URL, "--oauth-client-id", "other", "--auth-status"
+        )
+        assert code == 3
+        assert capsys.readouterr().out == "absent\n"
+
+    def test_status_ignores_a_token_from_the_other_grant(self, monkeypatch, capsys):
+        _seed(
+            client_id="AgentGateway", grant_type="client_credentials",
+            tokens=_tokens(), expires_at=time.time() + 600,
+        )
+        _no_network(monkeypatch)
+        code = _cli(
+            monkeypatch, "--mcp", URL, "--oauth-client-id", "AgentGateway",
+            "--auth-status",
         )
         assert code == 3
         assert capsys.readouterr().out == "absent\n"

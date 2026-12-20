@@ -45,7 +45,14 @@ if TYPE_CHECKING:
     from mcp.client.auth.oauth2 import OAuthContext
     from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
 
-    from mcp2cli.auth_store import AuthError, AuthRecord, AuthStore, OAuthDiscovery, TokenState
+    from mcp2cli.auth_store import (
+        AuthError,
+        AuthRecord,
+        AuthStore,
+        GrantType,
+        OAuthDiscovery,
+        TokenState,
+    )
 
 IS_WINDOWS = os.name == "nt"
 
@@ -1007,9 +1014,14 @@ class RecordTokenStorage:
     """
 
     def __init__(
-        self, store: AuthStore, static_client: OAuthClientInformationFull | None
+        self,
+        store: AuthStore,
+        static_client: OAuthClientInformationFull | None,
+        *,
+        grant_type: GrantType,
     ) -> None:
         self.store = store
+        self.grant_type: GrantType = grant_type
         self.memory_only = False  # True: writes update the in-memory record only
         self._static_client = static_client
         self._record = self._read()
@@ -1017,7 +1029,16 @@ class RecordTokenStorage:
 
     @property
     def discovery(self) -> OAuthDiscovery | None:
-        return self._record.discovery if self._record.client_id == self.client_id else None
+        record = self._record
+        if record.client_id != self.client_id:
+            return None
+        if record.grant_type not in (None, self.grant_type):
+            return None
+        return record.discovery
+
+    def _tokens(self) -> OAuthToken | None:
+        """The record's tokens if they were issued to this client and grant."""
+        return self._record.tokens_for(self.client_id, grant_type=self.grant_type)
 
     def _read(self) -> AuthRecord:
         from mcp2cli.auth_store import AuthRecord
@@ -1048,7 +1069,7 @@ class RecordTokenStorage:
 
     @property
     def expires_at(self) -> float | None:
-        if self._record.tokens_for(self.client_id) is None:
+        if self._tokens() is None:
             return None
         return self._record.expires_at
 
@@ -1061,14 +1082,14 @@ class RecordTokenStorage:
         return str(client.redirect_uris[0])
 
     async def get_tokens(self) -> OAuthToken | None:
-        return self._record.tokens_for(self.client_id)
+        return self._tokens()
 
     async def set_tokens(self, tokens: OAuthToken) -> None:
         # _handle_token_response supplies discovery for each new grant.
         # Only a refresh may keep the old refresh token (RFC 6749 §6). Fill it
         # in on the SDK's current token before publishing the single record.
         if self.pending_discovery is None and tokens.refresh_token is None:
-            previous = self._record.tokens_for(self.client_id)
+            previous = self._tokens()
             if previous is not None:
                 tokens.refresh_token = previous.refresh_token
         expires_at = (
@@ -1081,6 +1102,7 @@ class RecordTokenStorage:
                     "discovery": self.pending_discovery or self.discovery,
                     "expires_at": expires_at,
                     "client_id": self.client_id,
+                    "grant_type": self.grant_type,
                 }
             )
         )
@@ -1102,6 +1124,7 @@ class RecordTokenStorage:
                 update={
                     "client": None,
                     "client_id": None,
+                    "grant_type": None,
                     "tokens": None,
                     "discovery": None,
                     "expires_at": None,
@@ -1114,7 +1137,9 @@ class RecordTokenStorage:
 
     def token_state(self) -> TokenState:
         """State of the tokens issued to the client in use, as of now."""
-        return self._record.token_state(self.client_id, time.time())
+        return self._record.token_state(
+            self.client_id, time.time(), grant_type=self.grant_type
+        )
 
 
 class _CallbackHandler(BaseHTTPRequestHandler):
@@ -1690,6 +1715,7 @@ def build_oauth_provider(
                 token_endpoint_auth_method="client_secret_basic",
                 scope=scope,
             ),
+            grant_type="client_credentials",
         )
 
         class _RobustClientCredentialsProvider(
@@ -1780,7 +1806,7 @@ def build_oauth_provider(
         )
 
     # Read-only: the record is loaded, nothing is written.
-    storage = RecordTokenStorage(store, None)
+    storage = RecordTokenStorage(store, None, grant_type="authorization_code")
     build_redirect_uri = (
         redirect_uri or storage.registered_redirect_uri or _PLACEHOLDER_REDIRECT_URI
     )
@@ -6596,11 +6622,14 @@ def _auth_status(pre_args, url: str) -> TokenState:
         if pre_args.oauth_client_id
         else record.client.client_id if record and record.client else None
     )
-    state = (
-        record.token_state(client_id, time.time()) if record else TokenState.ABSENT
-    )
     client_credentials = _uses_client_credentials(
         pre_args.oauth_flow, pre_args.oauth_client_id, pre_args.oauth_client_secret
+    )
+    grant_type = "client_credentials" if client_credentials else "authorization_code"
+    state = (
+        record.token_state(client_id, time.time(), grant_type=grant_type)
+        if record
+        else TokenState.ABSENT
     )
     if client_credentials and state is not TokenState.VALID:
         return TokenState.REFRESHABLE

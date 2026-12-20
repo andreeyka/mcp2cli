@@ -83,7 +83,9 @@ mcp2cli --spec ./openapi.json --base-url https://api.example.com --oauth --list
 Credentials are stored in `~/.local/state/mcp2cli/auth/` (override with `MCP2CLI_AUTH_DIR`),
 one owner-only file per server, so subsequent calls reuse existing tokens and refresh
 automatically when they expire. Concurrent mcp2cli processes share one login and never open
-more than one browser window.
+more than one browser window. A token is used only by the client ID and grant type it was
+issued to: a user login and a client-credentials token for the same client ID never stand in
+for each other, and switching between them replaces the stored token.
 
 #### Logging in, checking and logging out
 
